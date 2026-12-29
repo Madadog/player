@@ -17,6 +17,7 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::mix::{Live, BLOCK};
 use crate::pitch::midi_to_freq;
+use crate::record::Beginning;
 use crate::track::Track;
 
 pub const MIN_SPEED: f64 = 0.25;
@@ -134,7 +135,9 @@ pub struct Engine {
     /// When the buffer being rendered will be heard.
     heard_at: Option<Instant>,
     /// When the first sound since `play` was, or will be, heard.
-    started_at: Option<Instant>,
+    started_at: Beginning,
+    /// Frames rendered since then.
+    since_start: u64,
 }
 
 impl Engine {
@@ -182,7 +185,8 @@ impl Engine {
             count_in: None,
             run_on: false,
             heard_at: None,
-            started_at: None,
+            started_at: Beginning::default(),
+            since_start: 0,
         }
     }
 
@@ -322,7 +326,8 @@ impl Engine {
             self.reset_to(self.frames());
         }
         self.finished = false;
-        self.started_at = None;
+        self.started_at = Beginning::default();
+        self.since_start = 0;
         self.count_in = None;
         self.playing = true;
     }
@@ -360,7 +365,7 @@ impl Engine {
 
     /// When the first sound since playback was last started was heard.
     pub fn started_at(&self) -> Option<Instant> {
-        self.started_at
+        self.started_at.get()
     }
 
     /// Tell the engine when what it renders next will be heard.
@@ -616,8 +621,15 @@ impl Engine {
                     self.count_in = None;
                     self.playing = true;
                 }
-            } else if self.playing && self.started_at.is_none() {
-                self.started_at = self.heard_at.map(|at| at + Duration::from_secs_f64(index as f64 / self.out_rate));
+            }
+            if self.playing {
+                // Once for each buffer, at its first frame that plays.
+                if index == 0 || self.since_start == 0 {
+                    if let Some(at) = self.heard_at {
+                        self.started_at.add(at + Duration::from_secs_f64(index as f64 / self.out_rate), self.since_start as f64 / self.out_rate);
+                    }
+                }
+                self.since_start += 1;
             }
             if self.playing && !held {
                 self.fade = (self.fade + fade_step).min(1.0);
@@ -734,6 +746,8 @@ pub fn stretched(samples: Vec<f32>, sample_rate: u32, speed: f64, semitones: f64
 pub struct Output {
     _stream: Option<cpal::Stream>,
     silent_stop: Option<Arc<AtomicBool>>,
+    failed: Arc<AtomicBool>,
+    opened: Instant,
     /// Why there is no sound, if the audio device could not be opened.
     pub error: Option<String>,
 }
@@ -743,14 +757,22 @@ impl Output {
     /// track needs no resampling. Falls back to a silent real-time clock so
     /// the transport still runs on machines without audio.
     pub fn open(engine: &Arc<Mutex<Engine>>, preferred_rate: Option<u32>) -> Output {
-        match open_stream(engine, preferred_rate) {
-            Ok(stream) => Output { _stream: Some(stream), silent_stop: None, error: None },
+        let (failed, opened) = (Arc::new(AtomicBool::new(false)), Instant::now());
+        match open_stream(engine, preferred_rate, &failed) {
+            Ok(stream) => Output { _stream: Some(stream), silent_stop: None, failed, opened, error: None },
             Err(error) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 spawn_silent_clock(engine.clone(), stop.clone());
-                Output { _stream: None, silent_stop: Some(stop), error: Some(error) }
+                Output { _stream: None, silent_stop: Some(stop), failed, opened, error: Some(error) }
             }
         }
+    }
+
+    /// Whether the device has gone, as when headphones are unplugged, and
+    /// the output wants opening again. Not true straight after it was
+    /// opened, so that a device which keeps failing is not tried nonstop.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) && self.opened.elapsed() > Duration::from_millis(500)
     }
 }
 
@@ -762,7 +784,14 @@ impl Drop for Output {
     }
 }
 
-fn open_stream(engine: &Arc<Mutex<Engine>>, preferred_rate: Option<u32>) -> Result<cpal::Stream, String> {
+/// Whether a stream is of no more use after an error, rather than having
+/// stuttered or been moved to another device.
+pub fn is_fatal(error: &cpal::Error) -> bool {
+    use cpal::ErrorKind as K;
+    !matches!(error.kind(), K::Xrun | K::DeviceChanged | K::RealtimeDenied)
+}
+
+fn open_stream(engine: &Arc<Mutex<Engine>>, preferred_rate: Option<u32>, failed: &Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let device = cpal::default_host().default_output_device().ok_or("No audio output device found")?;
     let default = device.default_output_config().map_err(|e| format!("Audio output unavailable: {e}"))?;
     let mut chosen = default;
@@ -782,11 +811,11 @@ fn open_stream(engine: &Arc<Mutex<Engine>>, preferred_rate: Option<u32>) -> Resu
     let build = |config: &cpal::SupportedStreamConfig| -> Result<cpal::Stream, String> {
         use cpal::SampleFormat as F;
         let stream = match config.sample_format() {
-            F::F32 => build_stream::<f32>(&device, config, engine.clone()),
-            F::I16 => build_stream::<i16>(&device, config, engine.clone()),
-            F::U16 => build_stream::<u16>(&device, config, engine.clone()),
-            F::I32 => build_stream::<i32>(&device, config, engine.clone()),
-            F::U8 => build_stream::<u8>(&device, config, engine.clone()),
+            F::F32 => build_stream::<f32>(&device, config, engine.clone(), failed.clone()),
+            F::I16 => build_stream::<i16>(&device, config, engine.clone(), failed.clone()),
+            F::U16 => build_stream::<u16>(&device, config, engine.clone(), failed.clone()),
+            F::I32 => build_stream::<i32>(&device, config, engine.clone(), failed.clone()),
+            F::U8 => build_stream::<u8>(&device, config, engine.clone(), failed.clone()),
             other => return Err(format!("Unsupported audio sample format {other}")),
         }
         .map_err(|e| format!("Cannot open audio output: {e}"))?;
@@ -801,6 +830,7 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     engine: Arc<Mutex<Engine>>,
+    failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -825,7 +855,12 @@ where
                 *out = T::from_sample(*s);
             }
         },
-        |err| eprintln!("audio stream error: {err}"),
+        move |err| {
+            // Some go on failing until they are closed: say so once.
+            if is_fatal(&err) && !failed.swap(true, Ordering::Relaxed) {
+                eprintln!("audio stream error: {err}");
+            }
+        },
         None,
     )
 }

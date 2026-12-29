@@ -129,20 +129,57 @@ pub fn abandoned(project: &Path) -> Vec<PathBuf> {
 /// Peaks kept of a recording in progress, a second.
 pub const PEAKS_PER_SECOND: usize = 100;
 
+/// When a stream of audio began, worked out from its callbacks. Each says
+/// when some later part of the stream was heard, more or less: they come
+/// early and late, and the delays devices report jump about, so the middle
+/// one of the first many is taken. (Going on for longer would let the
+/// difference between the device's clock and the computer's add up.)
+#[derive(Clone, Copy)]
+pub struct Beginning {
+    estimates: [Option<Instant>; 64],
+    count: usize,
+}
+
+impl Default for Beginning {
+    fn default() -> Self {
+        Beginning { estimates: [None; 64], count: 0 }
+    }
+}
+
+impl Beginning {
+    /// The audio `after` seconds into the stream was at `at`.
+    pub fn add(&mut self, at: Instant, after: f64) {
+        if self.count == self.estimates.len() || after > 3.0 {
+            return;
+        }
+        if let Some(estimate) = at.checked_sub(Duration::from_secs_f64(after)) {
+            self.estimates[self.count] = Some(estimate);
+            self.count += 1;
+        }
+    }
+
+    pub fn get(&self) -> Option<Instant> {
+        let mut known: Vec<Instant> = self.estimates.iter().flatten().copied().collect();
+        known.sort();
+        known.get(known.len().saturating_sub(1) / 2).copied()
+    }
+}
+
 /// What the input's callback, the thread writing the file and the
 /// interface share.
 struct Shared {
     /// Samples not yet written.
     pending: Mutex<Vec<f32>>,
     frames: AtomicU64,
-    /// When the first frame reached the microphone. Each callback gives an
-    /// estimate that can only be late, so the earliest is kept.
-    began: Mutex<Option<Instant>>,
+    /// Estimates of when the first frame reached the microphone.
+    began: Mutex<Beginning>,
     /// The loudest sample in each hundredth of a second, for drawing.
     peaks: Mutex<Vec<f32>>,
     /// The loudest sample since last asked, for the meter (as bits).
     level: Mutex<f32>,
     stop: AtomicBool,
+    /// The device has gone.
+    failed: AtomicBool,
 }
 
 impl Shared {
@@ -150,10 +187,11 @@ impl Shared {
         Arc::new(Shared {
             pending: Mutex::new(Vec::with_capacity(1 << 17)),
             frames: AtomicU64::new(0),
-            began: Mutex::new(None),
+            began: Mutex::new(Beginning::default()),
             peaks: Mutex::new(Vec::with_capacity(1 << 14)),
             level: Mutex::new(0.0),
             stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -180,10 +218,7 @@ impl Shared {
         drop((peaks, pending));
         let mut level = self.level.lock().unwrap();
         *level = level.max(loudest);
-        let mut began = self.began.lock().unwrap();
-        if let Some(estimate) = at.checked_sub(Duration::from_secs_f64(before as f64 / sample_rate as f64)) {
-            *began = Some(began.map_or(estimate, |b| b.min(estimate)));
-        }
+        self.began.lock().unwrap().add(at, before as f64 / sample_rate as f64);
     }
 }
 
@@ -296,11 +331,16 @@ impl Recorder {
     }
 
     pub fn began(&self) -> Option<Instant> {
-        *self.shared.began.lock().unwrap()
+        self.shared.began.lock().unwrap().get()
     }
 
     pub fn level(&self) -> f32 {
         std::mem::take(&mut *self.shared.level.lock().unwrap())
+    }
+
+    /// Whether the device has gone, so that no more will be recorded.
+    pub fn has_failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
     }
 
     /// Stop, and hand over what was recorded.
@@ -381,6 +421,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let (channels, sample_rate) = (config.channels().max(1) as usize, config.sample_rate());
+    let gone = shared.clone();
     device.build_input_stream(
         config.config(),
         move |data: &[T], info: &cpal::InputCallbackInfo| {
@@ -390,7 +431,11 @@ where
             let samples = data.iter().map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s));
             shared.take_in(samples, now.checked_sub(delay).unwrap_or(now), channels, sample_rate, keep);
         },
-        |err| eprintln!("audio input error: {err}"),
+        move |err| {
+            if crate::engine::is_fatal(&err) && !gone.failed.swap(true, Ordering::Relaxed) {
+                eprintln!("audio input error: {err}");
+            }
+        },
         None,
     )
 }
@@ -439,6 +484,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stream_began_when_most_of_its_callbacks_say() {
+        let start = Instant::now() + Duration::from_secs(10);
+        let mut began = Beginning::default();
+        assert_eq!(began.get(), None);
+        for i in 0..100 {
+            // Every fifth callback is 30 ms out, and the clock runs fast.
+            let after = i as f64 * 0.1;
+            let wrong = if i % 5 == 0 { 0.03 } else { 0.0 };
+            began.add(start + Duration::from_secs_f64(after * 1.0001 + wrong), after);
+        }
+        assert!((began.get().unwrap() - start).as_secs_f64() < 0.001);
+    }
+
+    #[test]
     fn each_track_takes_its_own_channels() {
         // Two frames of a four-channel device.
         let take = Take { sample_rate: 48000, channels: 4, samples: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] };
@@ -474,7 +533,7 @@ mod tests {
         assert_eq!(abandoned(&project), std::slice::from_ref(&file));
         let take = Take::read(&file).unwrap();
         assert_eq!((take.channels, take.sample_rate, take.samples.len(), take.samples[9600]), (2, 48000, 19200, 0.25));
-        assert_eq!(*shared.began.lock().unwrap(), Some(now));
+        assert_eq!(shared.began.lock().unwrap().get(), Some(now));
         let peaks = shared.peaks.lock().unwrap().clone();
         assert_eq!((peaks.len(), peaks[0], peaks[1], peaks[10]), (20, 0.5, 0.01, 0.25));
         // The header is right too, so other programs can play the file.

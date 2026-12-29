@@ -30,6 +30,8 @@ pub struct Touch {
     /// The project's name being typed, on its sheet.
     name: String,
     confirm_delete: bool,
+    /// Asked for on the command line, whatever the preferences say.
+    pub forced: bool,
     /// The style in force is the touch screen's.
     styled: bool,
     /// When the tempo button was tapped, for working out the tempo.
@@ -262,13 +264,19 @@ fn choices<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, Strin
     changed
 }
 
+/// A row of things of different heights, centred on one line.
+fn row<R>(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), contents).inner
+}
+
 /// A row that scrolls sideways where it does not fit.
 fn sideways(ui: &mut Ui, id: &str, contents: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::horizontal()
         .id_salt(id)
         .auto_shrink([false, true])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| ui.horizontal(contents));
+        .show(ui, |ui| row(ui, ui.available_height().min(44.0), contents));
 }
 
 impl App {
@@ -329,7 +337,14 @@ impl App {
             egui::Panel::top("touch-top").frame(frame).show(ui, |ui| self.touch_top(ui, wide));
         }
         egui::Panel::bottom("touch-bottom").frame(frame).resizable(false).show(ui, |ui| {
-            if tracks {
+            if tracks && wide {
+                row(ui, 60.0, |ui| {
+                    let transport = 390.0;
+                    let size = vec2(ui.available_width() - transport - 8.0, 44.0);
+                    ui.allocate_ui(size, |ui| self.touch_actions(ui));
+                    self.recorder_transport(ui);
+                });
+            } else if tracks {
                 self.touch_actions(ui);
                 self.recorder_transport(ui);
             } else {
@@ -372,6 +387,7 @@ impl App {
             self.toggle_play();
         }
         self.touch.home = true;
+        self.touch.sheet = None;
         self.touch.listed = None;
     }
 
@@ -507,7 +523,7 @@ impl App {
 
     fn touch_top(&mut self, ui: &mut Ui, wide: bool) {
         let tracks = self.mode == Mode::Edit;
-        ui.horizontal(|ui| {
+        row(ui, 44.0, |ui| {
             if icon_key(ui, Icon::Home, Vec2::splat(44.0), None, true, "Home").clicked() {
                 self.go_home();
             }
@@ -586,14 +602,14 @@ impl App {
             ui.label(mono(self.duration()));
         });
         if wide {
-            ui.horizontal(|ui| {
+            row(ui, 56.0, |ui| {
                 self.stand_transport(ui, 380.0, 56.0);
                 ui.add_space(4.0);
                 self.stand_chips(ui);
             });
         } else {
             ui.horizontal(|ui| self.stand_chips(ui));
-            ui.horizontal(|ui| self.stand_transport(ui, ui.available_width(), 72.0));
+            row(ui, 72.0, |ui| self.stand_transport(ui, ui.available_width(), 72.0));
         }
     }
 
@@ -643,18 +659,24 @@ impl App {
         let key = if transpose == 0.0 { "0".to_owned() } else { format!("{:+}", (transpose * 10.0).round() / 10.0) };
         let loop_label = match looped {
             LoopMode::Off => "Off",
+            LoopMode::Selection if self.session.selection.is_none() => "Off",
             LoopMode::Selection => "A – B",
             LoopMode::Section => "Section",
             LoopMode::Track => "All",
         };
         let delay = self.settings.start_delay;
         let count = if delay == 0 { "Off".to_owned() } else { format!("{delay} s") };
+        let view = match self.settings.view {
+            ViewMode::Waveform => "Wave",
+            ViewMode::Spectrogram => "Spectro",
+            other => other.label(),
+        };
         let chips = [
             (Sheet::Speed, "Speed", format!("{:.0}%", speed * 100.0), (speed != 1.0).then_some(ACCENT)),
             (Sheet::Key, "Key", key, (transpose != 0.0).then_some(ACCENT)),
-            (Sheet::Loop, "Loop", loop_label.to_owned(), (looped != LoopMode::Off).then_some(LOOP)),
+            (Sheet::Loop, "Loop", loop_label.to_owned(), (looped != LoopMode::Off && (looped != LoopMode::Selection || self.session.selection.is_some())).then_some(LOOP)),
             (Sheet::Start, "Count", count, (delay > 0).then_some(ACCENT)),
-            (Sheet::View, "View", self.settings.view.label().chars().take(8).collect(), None),
+            (Sheet::View, "View", view.to_owned(), None),
         ];
         for (sheet, name, value, lit) in chips {
             if chip(ui, width, name, &value, lit) {
@@ -685,7 +707,7 @@ impl App {
         let range = self.session.selection.is_some() && clip.is_none();
         let mut chosen = None;
         let mut sheet = None;
-        ui.horizontal(|ui| {
+        row(ui, 44.0, |ui| {
             for (icon, action) in [(Icon::Undo, Action::Undo), (Icon::Redo, Action::Redo)] {
                 if icon_key(ui, icon, vec2(42.0, 44.0), None, self.can(action), action.label()).clicked() {
                     chosen = Some(action);
@@ -702,9 +724,9 @@ impl App {
                 };
                 if let Some((_, muted)) = clip {
                     if let Some((number, count)) = takes {
-                        act(ui, self, Action::PreviousTake, "◀");
+                        act(ui, self, Action::PreviousTake, "‹");
                         ui.label(format!("Take {number}/{count}"));
-                        act(ui, self, Action::NextTake, "▶");
+                        act(ui, self, Action::NextTake, "›");
                     }
                     act(ui, self, Action::Split, "Split");
                     if key(ui, "Clip…", true) {
@@ -750,6 +772,7 @@ impl App {
                     // The new track is the one to record next.
                     edit.project.tracks.iter_mut().for_each(|t| t.armed = t.id == id);
                     edit.selected = Selected::Track(id);
+                    edit.reveal = Some(id);
                 }
                 if key(ui, "+ File…", true) {
                     self.clip_dialog(ui.ctx());
@@ -776,7 +799,8 @@ impl App {
 
     fn recorder_transport(&mut self, ui: &mut Ui) {
         let recording = self.recording().is_some();
-        ui.horizontal(|ui| {
+        let tall = if ui.available_height() < 64.0 { 58.0 } else { 64.0 };
+        row(ui, tall, |ui| {
             let gap = ui.spacing().item_spacing.x;
             let big = 96.0f32.min(ui.available_width() * 0.24);
             let side = ((ui.available_width() - 2.0 * big - 5.0 * gap) / 4.0).clamp(40.0, 90.0);
@@ -791,11 +815,11 @@ impl App {
                 self.toggle_loop();
             }
             let icon = if recording || self.playing { Icon::Pause } else { Icon::Play };
-            if icon_key(ui, icon, vec2(big, 64.0), Some(ACCENT), !recording, "Play or pause").clicked() {
+            if icon_key(ui, icon, vec2(big, tall), Some(ACCENT), !recording, "Play or pause").clicked() {
                 self.toggle_play();
             }
             let icon = if recording { Icon::Stop } else { Icon::Record };
-            if icon_key(ui, icon, vec2(big, 64.0), Some(RECORD), true, "Record, or stop recording").clicked() {
+            if icon_key(ui, icon, vec2(big, tall), Some(RECORD), true, "Record, or stop recording").clicked() {
                 self.toggle_recording();
             }
             let click = self.settings.click;
@@ -833,10 +857,12 @@ impl App {
         let width = screen.width().min(620.0);
         // Sheets used while listening leave what is behind them in view.
         let live = matches!(sheet, Sheet::Speed | Sheet::Key | Sheet::Loop | Sheet::Start | Sheet::View);
+        // Each its own, or it would start at the height of the one before.
+        let id = egui::Id::unique(("sheet", format!("{sheet:?}")));
         let below = ctx.content_rect().bottom() - screen.bottom();
-        let area = egui::Modal::default_area(egui::Id::unique("sheet")).anchor(Align2::CENTER_BOTTOM, vec2(screen.center().x - ctx.content_rect().center().x, -below));
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_BOTTOM, vec2(screen.center().x - ctx.content_rect().center().x, -below));
         let frame = egui::Frame::new().fill(Color32::from_rgb(38, 40, 47)).corner_radius(CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(16, 12));
-        let modal = egui::Modal::new(egui::Id::unique("sheet"))
+        let modal = egui::Modal::new(id)
             .area(area)
             .frame(frame)
             .backdrop_color(if live { Color32::TRANSPARENT } else { Color32::from_black_alpha(120) })
@@ -850,7 +876,7 @@ impl App {
                     });
                 });
                 let room = (screen.height() * 0.8 - 80.0).max(120.0);
-                egui::ScrollArea::vertical().id_salt(format!("{sheet:?}")).max_height(room).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(format!("{sheet:?}")).max_height(room).min_scrolled_height(room).show(ui, |ui| {
                     ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(110.0);
                     self.sheet_contents(ui, sheet);
                     ui.add_space(6.0);
@@ -931,7 +957,8 @@ impl App {
                 ui.add_space(4.0);
                 let busy = self.is_exporting();
                 let label = if busy { "Exporting…" } else { "Export" };
-                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::BLACK).strong()).fill(ACCENT).min_size(vec2(ui.available_width(), 50.0))).clicked() {
+                let button = egui::Button::new(RichText::new(label).color(Color32::BLACK).strong()).fill(ACCENT);
+                if ui.add_enabled_ui(!busy, |ui| ui.add_sized(vec2(ui.available_width(), 50.0), button)).inner.clicked() {
                     let name = self.loaded.as_ref().map_or("Mix".into(), |l| l.track.name.clone());
                     let path = unused(&exports_dir(), &name, self.settings.export.format.extension(), false);
                     self.start_export(path, ui.ctx());

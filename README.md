@@ -2,7 +2,9 @@
 
 A music player for transcription and rehearsal, for the desktop and
 [Android](#android), built with [egui](https://github.com/emilk/egui). Open a recording, slow it down, loop
-the hard bar, and read the notes off a pitch-axis spectrogram.
+the hard bar, and read the notes off a pitch-axis spectrogram; or record
+yourself along with it, track upon track. On a phone it is laid out for a
+[music stand](#on-a-phone).
 
 - **Zoomable display** of the waveform, a spectrogram, or both, with its own
   time ruler and playhead. `F` gives the display the whole screen.
@@ -60,6 +62,10 @@ the hard bar, and read the notes off a pitch-axis spectrogram.
   so half speed is also an octave down. "Reverse" (`R`) plays backwards.
   Preferences can raise the fastest speed (up to 800%) and make the speed
   control run from minus that to plus it, through zero into reverse.
+- **Key**: moves the music by semitones, or cents, at the same speed
+  (`Shift+↑`, `Shift+↓`), and is remembered per file.
+- **A count before playing**, set in Preferences, leaves time to get from
+  the mouse to the instrument.
 - **Playlists**: any number of named playlists of files. Add files from the
   playlist tab, by dropping several on the window, or on the command line.
   `N` and `P` skip between tracks, and the next track starts by itself when
@@ -99,13 +105,37 @@ what it is made of.
   selected cuts the loop selection out of the track, `Ctrl+D` duplicates,
   and `X` crossfades a clip with the ones it overlaps (equal-power or
   linear). Clips snap to each other and the playhead unless Alt is held.
+- **Editing a stretch of time**: `Ctrl`+drag over the ruler selects one (or
+  `A`, a clip's). It can be copied, cut, pasted, duplicated, deleted
+  leaving a gap, or deleted and closed up (`Shift+Delete`), on the selected
+  track or with "All tracks" on every one; "Crop" keeps only it. "Insert
+  silence" makes room at the playhead, `J` joins a clip to the next, `Q`
+  mutes one, `,` and `.` nudge it by 10 ms, and "Fade in to here" and "Fade
+  out from here" fade to and from the playhead. All are in the Edit menu.
+- **Takes**: recording over something keeps both. The clips lie on top of
+  each other as takes, of which one is heard; `Ctrl+T` and `Shift+T` change
+  which. Split them, and each part can use another take. With a loop on,
+  each time round is a take.
+- **Tempo and beats**: a project has a tempo and a number of beats to the
+  bar. "Grid" draws them and snaps to them, "Click" (`C`) is a metronome,
+  and one or two bars can be counted in before recording.
+- **Export** writes the mix, or each track to a file of its own, as WAV (16
+  or 24 bits or float) or FLAC; all of it or the selection, and normalized
+  if you like.
 - **Recording**: `Ctrl+R` or "Record" records to every armed track at once
   from the playhead, while the rest plays. Each audio track has its own
   **input**, chosen in the inspector: which device (or the default one) and
   which of its channels, as a stereo pair or one channel in mono, so a
   multi-channel interface can feed several tracks in one take. Takes are
-  saved as WAV files in a `.media` folder beside the project. Preferences
-  has a latency setting that moves new takes earlier.
+  saved as WAV files in a `.media` folder beside the project. "Check level"
+  shows how loud the input is before recording. Recordings go to disk as
+  they are made, so if the program or the battery stops, they are put on a
+  track of their own (at its start, wherever they were made) the next time
+  the project is opened. If the device is unplugged, recording stops and
+  what there was is kept.
+- **Lining up**: a take is placed by when the devices say its sound was
+  played and captured. Where they are wrong about that, a latency setting
+  in Preferences moves new takes earlier.
 - **Mixer** (`M`): a strip per track with fader, pan, mute, solo and a level
   meter; **buses** that tracks can be routed through; **VCAs** that move and
   mute a group of tracks' faders without the sound passing through them;
@@ -123,8 +153,8 @@ what it is made of.
   the height are remembered.
 - **Effects** on any track, bus or the master, edited in the inspector on
   the right: EQ, high- and low-pass filter, compressor, delay, reverb, gain.
-- **In-place processing** of a clip: normalize, reverse, or any of the
-  effects, written into a new audio file so it costs nothing afterwards.
+- **In-place processing** of a clip: normalize, reverse, mix to mono, change
+  its speed and pitch separately, or any of the effects, written into a new audio file so it costs nothing afterwards.
 - **Freezing** a track (`F` on it) renders its clips and effects to a file
   that is played instead, and locks them until it is unfrozen.
 - **MIDI tracks** hold MIDI files as clips, played through the SoundFont
@@ -213,7 +243,36 @@ with fractional display scaling.
 
 Woodshed also runs on Android phones and tablets (Android 8.0 or later,
 64-bit ARM). It is the same app, drawn the same way, with a few changes for
-touch screens and Android's storage rules:
+touch screens and Android's storage rules.
+
+### On a phone
+
+The touch layout opens on a list of your recordings, with buttons to start a
+new one or open a file. Hold the phone either way up; the screen stays on
+while the app is open, unless Preferences says otherwise.
+
+- **Play** is for the music stand: large buttons to play, step back and
+  forward, and set and skip between bookmarks, which are also a row of
+  labels to tap. Speed, key, loop, a count before playing, and the view are
+  each on a sheet that leaves the music in sight. Tap the display to move
+  the playhead, drag to look around, and pinch to zoom.
+- **Tracks** is the recorder: a large record button, the metronome, and
+  what can be done with whatever is selected. Tap a clip to select it, then
+  drag it, its edges or its fades; anything else that is dragged scrolls.
+  "Select" makes a drag select time instead. Tap a track's name for its
+  volume, pan, input and effects.
+- **Recording along with a song**: open it and tap Tracks. This makes a
+  project with the song on one track and an empty one for you. Wear
+  headphones, or the microphone hears the song too.
+
+New recordings are kept in `Music/Woodshed` if the app has access to your
+files, and otherwise in the app's own folder, **which Android deletes with
+the app**. Exports go to `Music/Woodshed` where Android allows.
+
+The app has to stay on the screen to record. On a desktop, `woodshed --touch`
+tries this layout, and Preferences can choose it for good.
+
+### Differences on Android
 
 - **Files**: Android has no file dialog a native app can use, so "Open…",
   "+ Files…", "Add clip…", saving projects and exporting playlists use a
@@ -221,16 +280,11 @@ touch screens and Android's storage rules:
   and Recordings. To list your files it needs **All files access**; the
   browser offers a button that opens that setting (on Android 10 and older,
   the usual storage permission prompt).
-- **Touch**: drag on the display to scrub, pinch to zoom, and drag with two
-  fingers to pan. Selections that a mouse makes with `Ctrl`+drag are made
-  with the **In** and **Out** buttons beside the loop menu instead, which
-  set the loop's start and end at the playhead (`I` and `O` on a keyboard).
-  Hover hints are not available.
 - **Recording** asks for microphone permission the first time.
 - **No SoundFont is preinstalled**: copy an `.sf2` file to the device and
   choose it in Preferences to play MIDI files with real instruments.
 - Settings, playlists and per-track sessions are kept in the app's private
-  storage. The app runs in landscape.
+  storage.
 - There is no FFmpeg fallback on Android, so files Symphonia cannot decode
   will not open.
 
@@ -264,10 +318,17 @@ a build artifact.
 | `←` `→` | Seek back / forward (`Shift`: further; steps set in Preferences) |
 | `Home` | Back to the start |
 | `↑` `↓` | Speed up / slow down by 5% |
+| `Shift+↑` `Shift+↓` | Key up / down a semitone |
 | `T` | Speed keeps pitch (time-stretch) on / off |
 | `R` | Play backwards / forwards |
 | `E` | Play mode / edit mode |
 | `S`, `X`, `Delete`, `Ctrl+D` | Edit mode: split, crossfade, delete, duplicate the clip |
+| `Ctrl+X`, `Ctrl+C`, `Ctrl+V` | Edit mode: cut, copy, paste a clip or a stretch of time |
+| `Shift+Delete` | Edit mode: delete and close up |
+| `J`, `Q`, `A` | Edit mode: join to the next clip, mute the clip, select its time |
+| `,` `.` | Edit mode: nudge the clip earlier / later |
+| `Shift+T`, `Ctrl+T` | Edit mode: previous / next take |
+| `C` | Edit mode: metronome on / off |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Edit mode: undo, redo |
 | `Ctrl+R` | Edit mode: record / stop |
 | `M` | Edit mode: unfold or fold the mixer |
@@ -334,10 +395,13 @@ Reset button appears beside each setting that has been changed.
   tracks divided among threads, so both sound the same. At normal speed
   the engine plays the live mixer; play mode, other speeds and reverse use
   the mixdown, which is what lets a project behave like a file.
-- `record.rs` captures every channel of each input device in use, and
-  `edit.rs` is edit mode's timeline, mixer and inspector, with a small
-  queue of background jobs whose results are applied on the interface
-  thread. `bench.rs` is `woodshed --benchmark [tracks] [seconds]`.
+- `record.rs` captures every channel of each input device in use straight to
+  disk, and `takes.rs` starts and stops it with the playback and turns what
+  it made into clips. `edit.rs` is edit mode's timeline, mixer and
+  inspector, with a small queue of background jobs whose results are
+  applied on the interface thread; `actions.rs` has the edits themselves,
+  with their menu and hotkeys, and `export.rs` writes the mix or its
+  tracks. `touch.rs` is the layout for phones. `bench.rs` is `woodshed --benchmark [tracks] [seconds]`.
 - `app.rs` holds the state, hotkeys, transport bar and bookmark sidebar;
   `session.rs` saves settings, playlists and per-file bookmarks under the
   user data directory.

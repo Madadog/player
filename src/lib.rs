@@ -38,7 +38,7 @@ pub fn wayland_session_with_x11() -> bool {
     cfg!(target_os = "linux") && (set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")) && set("DISPLAY")
 }
 
-/// The desktop program: `woodshed [files…]`, or `woodshed --benchmark …`.
+/// The desktop program: `woodshed [--touch] [files…]`, or `woodshed --benchmark …`.
 #[cfg(not(target_os = "android"))]
 pub fn desktop_main() -> eframe::Result {
     // A hidden command: measure the multitrack engine instead of opening a window.
@@ -51,13 +51,16 @@ pub fn desktop_main() -> eframe::Result {
         return Ok(());
     }
     let files: Vec<_> = std::env::args_os().skip(1).map(std::path::PathBuf::from).collect();
+    // `--touch` tries the phone's layout, in a window of a phone's shape.
+    let touch = files.iter().any(|f| f.as_os_str() == "--touch");
+    let (size, least) = if touch { ([400.0, 860.0], [320.0, 320.0]) } else { ([1200.0, 760.0], [640.0, 400.0]) };
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Woodshed")
             .with_app_id("woodshed")
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([640.0, 400.0])
+            .with_inner_size(size)
+            .with_min_inner_size(least)
             .with_drag_and_drop(true),
         ..Default::default()
     };

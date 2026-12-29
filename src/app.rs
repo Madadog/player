@@ -95,7 +95,7 @@ pub struct View {
 
 pub struct App {
     pub(crate) engine: Arc<Mutex<Engine>>,
-    output: Output,
+    pub(crate) output: Output,
     pub settings: Settings,
     pub session: Session,
     session_dirty: bool,
@@ -183,12 +183,12 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, mut files: Vec<PathBuf>) -> App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let mut settings = Settings::load();
-        // `--touch` tries the phone's layout on a desktop.
-        if files.iter().any(|f| f.as_os_str() == "--touch") {
-            files.retain(|f| f.as_os_str() != "--touch");
-            settings.touch = TouchMode::On;
-        }
+        let settings = Settings::load();
+        // `--touch` tries the phone's layout on a desktop, this once.
+        let before = files.len();
+        files.retain(|f| f.as_os_str() != "--touch");
+        let mut touch = Touch::default();
+        touch.forced = files.len() < before;
         let saved_settings = serde_json::to_string(&settings).unwrap_or_default();
         let engine = Arc::new(Mutex::new(Engine::new()));
         engine.lock().unwrap().set_volume(settings.volume);
@@ -250,7 +250,7 @@ impl App {
             mix_dialog: None,
             exporting: None,
             notice: None,
-            touch: Touch::default(),
+            touch,
             counting: None,
             awake: false,
         };
@@ -667,8 +667,9 @@ impl App {
                 let jobs = self.jobs();
                 let spectrograms = jobs.iter().map(|job| Self::start_analysis(&track, *job, ctx)).collect();
                 self.view.start = 0.0;
-                // An empty project opens on a minute of blank timeline.
-                self.view.span = if self.mode == Mode::Edit { track.duration().clamp(60.0, 300.0) } else { track.duration().min(30.0) };
+                // An empty project opens on a minute of blank timeline, or less
+                // where there is little width for it.
+                self.view.span = if self.mode == Mode::Edit { track.duration().clamp(if self.touch_on() { 20.0 } else { 60.0 }, 300.0) } else { track.duration().min(30.0) };
                 self.tiles = Default::default();
                 self.old_tiles = Default::default();
                 self.pos = 0.0;
@@ -686,6 +687,12 @@ impl App {
                 self.loaded = Some(Loaded { track, peaks: Arc::new(peaks), spectrograms, jobs, previous, midi, basic_synth });
             }
         }
+    }
+
+    /// Play through whatever device there is now.
+    pub(crate) fn reopen_output(&mut self) {
+        let rate = self.loaded.as_ref().map(|l| l.track.sample_rate);
+        self.output = Output::open(&self.engine, rate);
     }
 
     /// Let go of the open file.
@@ -722,7 +729,7 @@ impl App {
 
     /// Whether the interface is laid out for fingers.
     pub fn touch_on(&self) -> bool {
-        self.settings.touch.is_on()
+        self.touch.forced || self.settings.touch.is_on()
     }
 
     /// Write the project's mix, or its tracks, in the background.

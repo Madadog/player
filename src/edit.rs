@@ -89,7 +89,7 @@ pub struct Editing {
     /// The project the audio engine's live mixer was built from.
     pushed: Option<Project>,
     /// The pool has changed since then.
-    repush: bool,
+    pub repush: bool,
     /// When the project last changed, by the interface's clock.
     changed_at: f64,
     /// A mixdown being made in the background.
@@ -133,6 +133,8 @@ pub struct Editing {
     pub clipboard: Option<Clipboard>,
     /// How far the touch screen's drag has yet to scroll the tracks.
     scroll_by: f32,
+    /// A track to scroll into view.
+    pub reveal: Option<u64>,
     /// Where each track's lane was drawn on the last frame.
     lanes: Vec<(u64, Rect)>,
     /// The track a wheel gesture is resizing, and when it last did, so
@@ -180,6 +182,7 @@ impl Editing {
             range_tool: false,
             clipboard: None,
             scroll_by: 0.0,
+            reveal: None,
             lanes: Vec::new(),
             resizing: None,
             in_place: Effect::KINDS[0],
@@ -254,6 +257,16 @@ impl Editing {
         let problems = self.collect(true);
         self.project.save(&self.path)?;
         if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+    }
+
+    /// The mixer for the project as it stands. What is on a track being
+    /// recorded to is left out: one does not want to hear the last take
+    /// while playing the next.
+    pub fn build_live(&self) -> mix::Live {
+        let Some(recording) = &self.recording else { return mix::Live::build(&self.project, &self.pool, self.pushed.as_ref()) };
+        let mut heard = self.project.clone();
+        heard.tracks.iter_mut().filter(|t| recording.wave(t.id).is_some()).for_each(|t| t.clips.clear());
+        mix::Live::build(&heard, &self.pool, self.pushed.as_ref())
     }
 
     /// Have the system read in the streamed audio that is about to play.
@@ -513,7 +526,7 @@ impl App {
 
         // The live mixer hears of every change straight away.
         let changed = edit.pushed.as_ref() != Some(&edit.project);
-        let live = (changed || edit.repush).then(|| mix::Live::build(&edit.project, &edit.pool, edit.pushed.as_ref()));
+        let live = (changed || edit.repush).then(|| edit.build_live());
         let live_playing;
         {
             let mut engine = self.engine.lock().unwrap();
@@ -679,14 +692,14 @@ impl App {
                             Output::Bus(bus) => buses.iter().find(|b| b.0 == bus).map_or("Master", |b| b.1.as_str()),
                             Output::Master => "Master",
                         };
-                        egui::ComboBox::from_id_salt(("out", id)).width(74.0).selected_text(output).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("out", id)).width(74.0).truncate().selected_text(output).show_ui(ui, |ui| {
                             ui.selectable_value(&mut lane.output, Output::Master, "Master");
                             for (bus, name) in &buses {
                                 ui.selectable_value(&mut lane.output, Output::Bus(*bus), name);
                             }
                         });
                         let name = vca.map_or("No VCA", |v| v.1.as_str());
-                        egui::ComboBox::from_id_salt(("vca", id)).width(74.0).selected_text(name).show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("vca", id)).width(74.0).truncate().selected_text(name).show_ui(ui, |ui| {
                             ui.selectable_value(&mut lane.vca, None, "No VCA");
                             for (vca, name, ..) in &vcas {
                                 ui.selectable_value(&mut lane.vca, Some(*vca), name);
@@ -797,7 +810,7 @@ impl App {
                     if let Some((number, count)) = edit.project.take_number(id) {
                         ui.horizontal(|ui| {
                             ui.label(format!("Take {number} of {count}"));
-                            for (text, act) in [("◀", Action::PreviousTake), ("▶", Action::NextTake), ("Delete take", Action::DeleteTake)] {
+                            for (text, act) in [("‹", Action::PreviousTake), ("›", Action::NextTake), ("Delete take", Action::DeleteTake)] {
                                 if ui.button(text).on_hover_text(act.hint()).clicked() {
                                     action = Some(act);
                                 }
@@ -872,6 +885,7 @@ impl App {
     }
 
     pub fn input_panel(&mut self, ui: &mut Ui) {
+        let touch = self.touch_on();
         let Some(edit) = self.edit.as_mut() else { return };
         ui.scope(|ui| {
             if let Some(id) = edit.selected_track().filter(|id| edit.project.track(*id).is_some_and(|t| t.kind == TrackKind::Audio)) {
@@ -900,7 +914,7 @@ impl App {
                         (Some(name), None) => name.clone(),
                         (Some(name), Some(_)) => format!("{name} (not connected)"),
                     };
-                    egui::ComboBox::from_id_salt("track-input").width((ui.available_width() - 70.0).max(80.0)).selected_text(shown).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("track-input").width((ui.available_width() - if touch { 104.0 } else { 70.0 }).max(80.0)).truncate().selected_text(shown).show_ui(ui, |ui| {
                         let default = inputs.iter().find(|i| i.default).map_or("Default input".to_owned(), |i| format!("Default input ({})", i.name));
                         ui.selectable_value(&mut lane.input, None, default);
                         for input in &inputs {
@@ -1013,7 +1027,7 @@ impl App {
         let duration = self.duration();
         let now = ui.input(|i| i.time);
         let full = ui.available_rect_before_wrap();
-        let lanes_x = Rangef::new(full.left() + sizes.header, full.right() - 12.0);
+        let lanes_x = Rangef::new(full.left() + sizes.header, full.right() - if touch { 0.0 } else { 12.0 });
         let (start, span) = (self.view.start, self.view.span);
         let x_of = move |t: f64| lanes_x.min + ((t - start) / span) as f32 * lanes_x.span();
         let t_of = move |x: f32| start + ((x - lanes_x.min) / lanes_x.span()) as f64 * span;
@@ -1401,7 +1415,9 @@ impl App {
 
                     // ---- clips
                     let lane = &edit.project.tracks[index];
-                    for clip in lane.clips.iter().filter(|c| !c.hidden()) {
+                    // What is being recorded over is out of the way, as it is of the ear.
+                    let over = edit.recording.as_ref().is_some_and(|r| r.wave(id).is_some());
+                    for clip in lane.clips.iter().filter(|c| !c.hidden() && !over) {
                         let rect = clip_rect(clip);
                         if rect.right() < lane_rect.left() || rect.left() > lane_rect.right() {
                             continue;
@@ -1475,7 +1491,7 @@ impl App {
                         // What is being played, as it is played.
                         let from = recording.from();
                         let rect = Rect::from_x_y_ranges(x_of(from)..=x_of(pos).max(x_of(from) + 2.0), lane_rect.shrink(2.0).y_range());
-                        painter.rect_filled(rect, CornerRadius::same(3), RECORD.gamma_multiply(0.45));
+                        painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(100, 34, 38));
                         let visible = rect.intersect(lane_rect);
                         for i in 0..visible.width().max(0.0).ceil() as usize {
                             let x = visible.left() + i as f32;
@@ -1517,6 +1533,16 @@ impl App {
                 });
             });
             edit.scroll = shown.state.clamped_offset().y;
+            if let Some((_, lane)) = edit.reveal.take().and_then(|id| lanes.iter().find(|l| l.0 == id)) {
+                edit.scroll_by -= (lane.bottom() - body.bottom()).max(0.0) - (body.top() - lane.top()).max(0.0);
+                ui.ctx().request_repaint();
+            }
+            // Clicking where there is nothing selects nothing.
+            let bottom = lanes.last().map_or(body.top(), |(_, r): &(u64, Rect)| r.bottom() + 2.0);
+            let rest = Rect::from_min_max(pos2(body.left(), bottom.max(body.top())), body.max);
+            if rest.height() > 4.0 && ui.interact(rest, ui.scope_id().with("below"), Sense::click()).clicked() {
+                edit.selected_clip = None;
+            }
         });
         // The playhead in the ruler, over everything.
         let x = x_of(pos);

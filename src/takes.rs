@@ -172,9 +172,13 @@ impl App {
             Err(e) => return self.error = Some(e),
         };
         let waves = vec![Vec::new(); recorders.len()];
+        edit.reveal = tracks.first().map(|t| t.0);
         edit.recording = Some(Recording { recorders, waves, tracks, start, region, gap, looped: false, last: start, level: 0.0 });
+        let live = edit.build_live();
+        edit.repush = true;
         let mut engine = self.engine.lock().unwrap();
         engine.pause();
+        let old = engine.set_live(Some(live));
         engine.set_run_on(true);
         engine.set_loop(region, gap);
         engine.seek(start);
@@ -182,6 +186,8 @@ impl App {
             Some(click) if bars > 0 => engine.play_after(bars * click.beats, click),
             _ => engine.play(),
         }
+        drop(engine);
+        drop(old);
     }
 
     pub fn stop_recording(&mut self) {
@@ -189,6 +195,7 @@ impl App {
         let latency = self.settings.record_latency_ms as f64 / 1000.0;
         let Some(edit) = self.edit.as_mut() else { return };
         let Some(Recording { recorders, tracks, start, region, gap, .. }) = edit.recording.take() else { return };
+        edit.repush = true;
         let began_playing = {
             let mut engine = self.engine.lock().unwrap();
             engine.pause();
@@ -269,6 +276,17 @@ impl App {
                 self.record_when_allowed = None;
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        // Headphones or a microphone were plugged in or out. What is played
+        // carries on through whatever there is now; a recording would no
+        // longer line up with it, so that ends here.
+        let output_gone = self.output.has_failed();
+        if self.recording().is_some_and(|r| output_gone || r.recorders.iter().any(Recorder::has_failed)) {
+            self.stop_recording();
+            self.notify("The sound device changed, so recording stopped. What was recorded is kept");
+        }
+        if output_gone {
+            self.reopen_output();
         }
         let pos = self.pos;
         let Some(edit) = self.edit.as_mut() else { return };
