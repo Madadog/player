@@ -1,10 +1,11 @@
-name: Woodshed Android APK
+name: Android APK
 
 on:
   push:
-    paths: ["woodshed/**", ".github/workflows/woodshed-android.yml"]
+    branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
-    paths: ["woodshed/**", ".github/workflows/woodshed-android.yml"]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -26,8 +27,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            woodshed/target
-          key: woodshed-android-${{ hashFiles('woodshed/Cargo.lock') }}
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}
 
       # The runner image has the Android SDK; make sure of the parts used.
       - name: Android SDK packages
@@ -52,9 +53,9 @@ jobs:
         env:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" woodshed/android/build-apk.sh
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" android/build-apk.sh
 
       - uses: actions/upload-artifact@v4
         with:
           name: woodshed-apk
-          path: woodshed/target/android/woodshed.apk
+          path: target/android/woodshed.apk

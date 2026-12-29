@@ -198,7 +198,6 @@ the machine rather than the mixer; it is the number to watch on a real one.
 ## Build and run
 
 ```sh
-cd woodshed
 cargo run --release -- path/to/song.mp3   # optional; several files go into the playlist
 ```
 
@@ -209,9 +208,6 @@ On a Wayland desktop the window is opened through X11 (XWayland), because
 the windowing library cannot receive dropped files on Wayland. A preference
 turns this off; dropping files then stops working, but text may be sharper
 with fractional display scaling.
-
-This crate is deliberately not part of the workspace at the repository root:
-it has its own `Cargo.lock`.
 
 ## Android
 
@@ -246,8 +242,8 @@ the Android SDK and NDK (no Gradle):
 ```sh
 sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
 rustup target add aarch64-linux-android
-ANDROID_HOME=~/Android/Sdk woodshed/android/build-apk.sh
-adb install woodshed/target/android/woodshed.apk
+ANDROID_HOME=~/Android/Sdk android/build-apk.sh
+adb install target/android/woodshed.apk
 ```
 
 It compiles the library as `libwoodshed.so` for each ABI in `ABIS` (default
@@ -299,14 +295,14 @@ a build artifact.
 | `Ctrl`+drag | Select a loop region; drag its edges to adjust |
 | Click the piano | Play that note |
 | Drag the divider | Resize waveform against spectrogram |
-
-Double-clicking any slider puts it back to its default. In Preferences, a
-Reset button appears beside each setting that has been changed.
 | Right-drag | Pan |
 | Scroll | Zoom the timeline (`Shift`: pan) |
 | `Alt`+scroll | Zoom the pitch axis |
 | Scroll on the piano | Pan the pitch axis (`Ctrl`: zoom) |
 | Drag a bookmark flag | Move the bookmark |
+
+Double-clicking any slider puts it back to its default. In Preferences, a
+Reset button appears beside each setting that has been changed.
 
 ## How it works
 

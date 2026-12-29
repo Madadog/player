@@ -92,7 +92,7 @@ fn decode_with_ffmpeg(path: &Path, progress: &AtomicU32) -> Result<(u32, Vec<f32
         }
     }
     let _ = child.wait();
-    let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     if samples.len() < 2 {
         return Err("ffmpeg found no audio in this file".into());
     }

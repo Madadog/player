@@ -3,11 +3,8 @@ name = "woodshed"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/Madadog/player"
 description = "A music player for transcription and rehearsal: zoomable waveform/spectrogram, pitch readout, loops and bookmarks"
-
-# A standalone project: it has a large GUI dependency tree, so it stays out of
-# the fmpiano workspace (and its Cargo.lock) at the repository root.
-[workspace]
 
 # The library holds the whole app; the desktop binary (main.rs) and the
 # Android build (android/build-apk.sh, which compiles it as a cdylib) both
