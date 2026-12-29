@@ -81,10 +81,19 @@ pub fn write(path: &Path, sample_rate: u32, samples: &[f32], format: Format) -> 
             use flacenc::component::BitRepr;
             use flacenc::error::Verify;
             let wrong = |e: String| format!("Cannot encode {}: {e}", path.display());
-            let config = flacenc::config::Encoder::default().into_verified().map_err(|e| wrong(format!("{:?}", e.1)))?;
+            let mut config = flacenc::config::Encoder::default();
+            // Count bits rather than estimate them: the estimate leaves out
+            // a limit of the format, and loud noise came out ten times the
+            // size of the audio.
+            config.subframe_coding.fixed.order_sel = flacenc::config::OrderSel::BitCount;
+            let config = config.into_verified().map_err(|e| wrong(format!("{:?}", e.1)))?;
             let samples: Vec<i32> = quantized(samples, 24).collect();
             let source = flacenc::source::MemSource::from_samples(&samples, 2, 24, sample_rate as usize);
-            let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size).map_err(|e| wrong(format!("{e:?}")))?;
+            let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size).map_err(|e| wrong(format!("{e:?}")))?;
+            // The last block may be shorter and is not meant to count, but the
+            // encoder counts it, and some decoders (this program's) then take
+            // the file to have blocks of varying size and cannot read it.
+            stream.stream_info_mut().set_block_sizes(config.block_size, config.block_size).map_err(|e| wrong(format!("{e:?}")))?;
             let mut sink = flacenc::bitsink::ByteSink::new();
             stream.write(&mut sink).map_err(|e| wrong(format!("{e:?}")))?;
             std::fs::write(path, sink.as_slice()).map_err(failed)
@@ -167,15 +176,28 @@ mod tests {
     fn every_format_reads_back() {
         let dir = std::env::temp_dir().join(format!("woodshed-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let samples: Vec<f32> = (0..20000).map(|i| (i as f32 * 0.01).sin() * 0.7).collect();
-        for (format, error) in [(Format::Wav16, 1e-4), (Format::Wav24, 1e-6), (Format::WavFloat, 1e-7), (Format::Flac, 1e-6)] {
-            let path = dir.join(format!("{format:?}.{}", format.extension()));
-            write(&path, 44100, &samples, format).unwrap();
-            let back = crate::track::decode(&path, &AtomicU32::new(0)).unwrap();
-            assert_eq!(back.sample_rate, 44100);
-            assert!(back.samples.len() >= samples.len(), "{format:?}: {}", back.samples.len());
-            let worst = samples.iter().zip(&back.samples).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(worst <= error, "{format:?}: {worst}");
+        let tone = |n: usize| (0..n).map(|i| (i as f32 * 0.01).sin() * 0.7).collect::<Vec<f32>>();
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..50000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as f32 / u32::MAX as f32 - 0.5) * 1.9
+            })
+            .collect();
+        // Blocks that come out even and ones that do not; hardly anything; and
+        // noise, which cannot be compressed but should not grow either.
+        for samples in [tone(20000), tone(81920), tone(81940), tone(2), noise] {
+            for (format, error) in [(Format::Wav16, 1e-4), (Format::Wav24, 1e-6), (Format::WavFloat, 1e-7), (Format::Flac, 1e-6)] {
+                let path = dir.join(format!("{format:?}.{}", format.extension()));
+                write(&path, 44100, &samples, format).unwrap();
+                let size = std::fs::metadata(&path).unwrap().len() as usize;
+                assert!(size < samples.len() * 4 + 400, "{format:?}: {size} bytes for {} samples", samples.len());
+                // Without the help of ffmpeg, which phones do not have.
+                let (rate, back) = crate::track::decode_built_in(&path, &AtomicU32::new(0)).unwrap();
+                assert_eq!((rate, back.len()), (44100, samples.len()), "{format:?}");
+                let worst = samples.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(worst <= error, "{format:?}: {worst}");
+            }
         }
         std::fs::remove_dir_all(&dir).ok();
     }

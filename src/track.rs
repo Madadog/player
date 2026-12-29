@@ -198,7 +198,7 @@ pub fn decode(path: &Path, progress: &AtomicU32) -> Result<Track, String> {
     Ok(Track { path: path.to_path_buf(), name, sample_rate, samples })
 }
 
-fn decode_built_in(path: &Path, progress: &AtomicU32) -> Result<(u32, Vec<f32>), String> {
+pub(crate) fn decode_built_in(path: &Path, progress: &AtomicU32) -> Result<(u32, Vec<f32>), String> {
     let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
