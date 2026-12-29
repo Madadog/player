@@ -54,6 +54,11 @@ pub struct Clip {
     pub fade_in: f64,
     pub fade_out: f64,
     pub fade_shape: FadeShape,
+    /// Silent, but kept. Among takes, every one but the one in use is muted.
+    pub muted: bool,
+    /// Clips on a track with the same (non-zero) number are takes of the
+    /// same stretch of music: one is heard, and the rest wait behind it.
+    pub take: u64,
 }
 
 impl Default for Clip {
@@ -69,11 +74,18 @@ impl Default for Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             fade_shape: FadeShape::default(),
+            muted: false,
+            take: 0,
         }
     }
 }
 
 impl Clip {
+    /// Waiting behind another take, and so not shown on the timeline.
+    pub fn hidden(&self) -> bool {
+        self.take != 0 && self.muted
+    }
+
     pub fn end(&self) -> f64 {
         self.start + self.length
     }
@@ -191,6 +203,25 @@ pub struct Project {
     pub vcas: Vec<Vca>,
     pub master: Strip,
     pub next_id: u64,
+    /// Beats a minute, for the metronome and the grid.
+    pub tempo: f64,
+    /// Beats in a bar.
+    pub beats: u32,
+}
+
+/// What was cut or copied: for each track it came from, its place below
+/// the first of them, its kind, and its clips with times from the start
+/// of what was copied.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Clipboard {
+    pub tracks: Vec<(usize, TrackKind, Vec<Clip>)>,
+    pub length: f64,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.iter().all(|t| t.2.is_empty())
+    }
 }
 
 impl Default for Project {
@@ -202,6 +233,8 @@ impl Default for Project {
             vcas: Vec::new(),
             master: Strip::named("Master".into()),
             next_id: 1,
+            tempo: 120.0,
+            beats: 4,
         }
     }
 }
@@ -213,6 +246,10 @@ pub enum Process {
     /// Bring the loudest sample to just under full scale.
     Normalize,
     Reverse,
+    /// Both sides the same.
+    Mono,
+    /// Play at `speed` times the speed, `semitones` higher, independently.
+    Stretch { speed: f64, semitones: f64 },
 }
 
 impl Project {
@@ -283,8 +320,46 @@ impl Project {
         Some(id)
     }
 
+    /// The ids of a clip and, if it is a take, of its other takes.
+    fn stack(&self, clip: u64) -> Vec<u64> {
+        let Some((lane, this)) = self.clip(clip) else { return Vec::new() };
+        lane.clips.iter().filter(|c| c.id == clip || (this.take != 0 && c.take == this.take)).map(|c| c.id).collect()
+    }
+
     /// Cut a clip in two at `time`. Returns the id of the second part.
+    /// Takes are cut together, so that a different one can then be chosen
+    /// for each part.
     pub fn split(&mut self, clip: u64, time: f64) -> Option<u64> {
+        let (_, this) = self.clip(clip)?;
+        if time <= this.start + 0.001 || time >= this.end() - 0.001 {
+            return None;
+        }
+        if this.take == 0 {
+            return self.split_one(clip, time);
+        }
+        let group = self.id();
+        let mut second = None;
+        // In order, so that a take keeps its number on both sides.
+        for take in self.stack(clip) {
+            match self.split_one(take, time) {
+                Some(part) => {
+                    self.clip_mut(part)?.take = group;
+                    if take == clip {
+                        second = Some(part);
+                    }
+                }
+                // Not under the cut: it goes with the side it is on.
+                None => {
+                    if let Some(c) = self.clip_mut(take).filter(|c| c.start + c.length * 0.5 >= time) {
+                        c.take = group;
+                    }
+                }
+            }
+        }
+        second
+    }
+
+    fn split_one(&mut self, clip: u64, time: f64) -> Option<u64> {
         let id = self.id();
         let lane = self.tracks.iter_mut().filter(|t| t.frozen.is_none()).find(|t| t.clips.iter().any(|c| c.id == clip))?;
         let first = lane.clips.iter_mut().find(|c| c.id == clip)?;
@@ -306,23 +381,244 @@ impl Project {
         Some(id)
     }
 
+    /// Cut whatever crosses `time` on a track in two there.
+    fn split_track(&mut self, track: u64, time: f64) {
+        let ids: Vec<u64> = self.track(track).map(|t| t.clips.iter().map(|c| c.id).collect()).unwrap_or_default();
+        for id in ids {
+            self.split(id, time);
+        }
+    }
+
     /// Remove everything between two times from a track, leaving a gap.
     pub fn cut_range(&mut self, track: u64, from: f64, to: f64) {
-        let ids: Vec<u64> = self.track(track).map(|t| t.clips.iter().map(|c| c.id).collect()).unwrap_or_default();
-        for id in ids {
-            self.split(id, from);
-        }
-        let ids: Vec<u64> = self.track(track).map(|t| t.clips.iter().map(|c| c.id).collect()).unwrap_or_default();
-        for id in ids {
-            self.split(id, to);
-        }
+        self.split_track(track, from);
+        self.split_track(track, to);
         if let Some(lane) = self.track_mut(track).filter(|t| t.frozen.is_none()) {
             lane.clips.retain(|c| !(c.start >= from - 1e-6 && c.end() <= to + 1e-6));
         }
     }
 
+    /// Move everything on a track that starts at `from` or later by `by`.
+    fn slide(&mut self, track: u64, from: f64, by: f64) {
+        if let Some(lane) = self.track_mut(track).filter(|t| t.frozen.is_none()) {
+            lane.clips.iter_mut().filter(|c| c.start >= from - 1e-6).for_each(|c| c.start = (c.start + by).max(0.0));
+        }
+    }
+
+    /// Remove a stretch of time from tracks, bringing what follows forward.
+    pub fn ripple_delete(&mut self, tracks: &[u64], from: f64, to: f64) {
+        for &track in tracks {
+            self.cut_range(track, from, to);
+            self.slide(track, to, from - to);
+        }
+    }
+
+    /// Open a gap of silence at a point, moving what follows later.
+    pub fn insert_gap(&mut self, tracks: &[u64], at: f64, length: f64) {
+        for &track in tracks {
+            self.split_track(track, at);
+            self.slide(track, at, length);
+        }
+    }
+
+    /// Keep only what is between two times, and start the tracks with it.
+    pub fn crop(&mut self, tracks: &[u64], from: f64, to: f64) {
+        let end = self.length().max(to) + 1.0;
+        for &track in tracks {
+            self.cut_range(track, to, end);
+            self.cut_range(track, 0.0, from);
+            self.slide(track, from, -from);
+        }
+    }
+
+    /// Copy a stretch of some tracks. Of takes, only the ones in use.
+    pub fn copy_range(&self, tracks: &[u64], from: f64, to: f64) -> Clipboard {
+        let places: Vec<usize> = (0..self.tracks.len()).filter(|i| tracks.contains(&self.tracks[*i].id)).collect();
+        let first = places.first().copied().unwrap_or(0);
+        // Cutting a copy of the project is the same work as cutting it.
+        let mut scratch = self.clone();
+        scratch.tracks.iter_mut().for_each(|t| t.frozen = None);
+        let mut copied = Vec::new();
+        for place in places {
+            let id = self.tracks[place].id;
+            scratch.split_track(id, from);
+            scratch.split_track(id, to);
+            let lane = scratch.track(id).unwrap();
+            let within = lane.clips.iter().filter(|c| !c.hidden() && c.start >= from - 1e-6 && c.end() <= to + 1e-6);
+            let clips = within.map(|c| Clip { start: c.start - from, take: 0, ..c.clone() }).collect();
+            copied.push((place - first, lane.kind, clips));
+        }
+        Clipboard { tracks: copied, length: to - from }
+    }
+
+    pub fn copy_clip(&self, clip: u64) -> Option<Clipboard> {
+        let (lane, clip) = self.clip(clip)?;
+        let copy = Clip { start: 0.0, take: 0, ..clip.clone() };
+        Some(Clipboard { tracks: vec![(0, lane.kind, vec![copy])], length: clip.length })
+    }
+
+    /// Put copied clips down at `at`, the first of them on `track`, those
+    /// of other tracks on the tracks as far below it. Where there is no
+    /// track that can take them, one is added. Returns the new clips.
+    pub fn paste(&mut self, clipboard: &Clipboard, track: Option<u64>, at: f64) -> Vec<u64> {
+        let first = track.and_then(|id| self.tracks.iter().position(|t| t.id == id));
+        let mut pasted = Vec::new();
+        for (below, kind, clips) in clipboard.tracks.iter().filter(|t| !t.2.is_empty()) {
+            let place = first.and_then(|f| self.tracks.get(f + below)).filter(|t| t.kind == *kind && t.frozen.is_none()).map(|t| t.id);
+            let target = place.unwrap_or_else(|| self.add_track(*kind));
+            for clip in clips {
+                let id = self.id();
+                pasted.push(id);
+                self.track_mut(target).unwrap().clips.push(Clip { id, start: at + clip.start, ..clip.clone() });
+            }
+        }
+        pasted
+    }
+
+    /// Remove a clip, with all of its takes.
     pub fn remove_clip(&mut self, clip: u64) {
+        let stack = self.stack(clip);
+        self.tracks.iter_mut().filter(|t| t.frozen.is_none()).for_each(|t| t.clips.retain(|c| !stack.contains(&c.id)));
+    }
+
+    /// Move a clip, and its other takes with it, to start at `start`.
+    pub fn move_clip(&mut self, clip: u64, start: f64) {
+        let Some(was) = self.clip(clip).map(|(_, c)| c.start) else { return };
+        let by = start.max(0.0) - was;
+        for id in self.stack(clip) {
+            if let Some(c) = self.clip_mut(id) {
+                c.start = (c.start + by).max(0.0);
+            }
+        }
+    }
+
+    /// Put a recording on a track, divided into its times round a loop.
+    /// Each time is a take, and so is whatever the recording goes over, so
+    /// that recording again over a mistake (or a whole song) replaces it
+    /// without losing it. Returns the clip in use.
+    pub fn place_recording(&mut self, track: u64, source: &Path, passes: &[crate::record::Pass]) -> Option<u64> {
+        self.track(track).filter(|t| t.frozen.is_none())?;
+        let (from, to) = passes.iter().fold((f64::MAX, 0.0f64), |(a, b), p| (a.min(p.start), b.max(p.start + p.length)));
+        // Cut out what is under it.
+        self.split_track(track, from);
+        self.split_track(track, to);
+        let group = self.id();
+        let mut under = Vec::new();
+        for clip in &mut self.track_mut(track)?.clips {
+            if clip.start < to - 0.01 && clip.end() > from + 0.01 {
+                // A clip silenced by hand stays out of it.
+                if clip.muted && clip.take == 0 {
+                    continue;
+                }
+                (clip.take, clip.muted) = (group, true);
+                under.push(clip.id);
+            }
+        }
+        // The one to use: the last to go (nearly) all the way.
+        let longest = passes.iter().fold(0.0f64, |a, p| a.max(p.length));
+        let best = passes.iter().rposition(|p| p.length > longest * 0.9)?;
+        let mut used = None;
+        for (i, pass) in passes.iter().enumerate() {
+            let id = self.add_clip(track, source, pass.start, pass.length)?;
+            let clip = self.clip_mut(id)?;
+            clip.offset = pass.offset;
+            if passes.len() > 1 || !under.is_empty() {
+                (clip.take, clip.muted) = (group, i != best);
+            }
+            if i == best {
+                used = Some(id);
+            }
+        }
+        used
+    }
+
+    /// Which take a clip is, counting from 1, and of how many.
+    pub fn take_number(&self, clip: u64) -> Option<(usize, usize)> {
+        let stack = self.stack(clip);
+        (stack.len() > 1).then(|| (stack.iter().position(|c| *c == clip).unwrap_or(0) + 1, stack.len()))
+    }
+
+    /// Use the take `step` places from this one instead. Returns it.
+    pub fn switch_take(&mut self, clip: u64, step: isize) -> Option<u64> {
+        let stack = self.stack(clip);
+        let at = stack.iter().position(|c| *c == clip)? as isize;
+        let next = stack[(at + step).rem_euclid(stack.len() as isize) as usize];
+        for id in stack {
+            self.clip_mut(id)?.muted = id != next;
+        }
+        Some(next)
+    }
+
+    /// Throw one take away, and use the one before it. Returns that one.
+    pub fn delete_take(&mut self, clip: u64) -> Option<u64> {
+        let next = self.switch_take(clip, -1).filter(|next| *next != clip)?;
         self.tracks.iter_mut().filter(|t| t.frozen.is_none()).for_each(|t| t.clips.retain(|c| c.id != clip));
+        if self.stack(next).len() == 1 {
+            self.clip_mut(next)?.take = 0;
+        }
+        Some(next)
+    }
+
+    /// Undo a split: join a clip to the one straight after it, if they
+    /// carry on from each other in the same file.
+    pub fn heal(&mut self, clip: u64) -> bool {
+        let Some((lane, this)) = self.clip(clip).filter(|(t, _)| t.frozen.is_none()) else { return false };
+        let follows = |c: &&Clip| {
+            c.id != this.id && c.source == this.source && !c.hidden()
+                && (c.start - this.end()).abs() < 1e-3
+                && (c.offset - this.offset - this.length).abs() < 1e-3
+        };
+        let Some(next) = lane.clips.iter().find(follows).cloned() else { return false };
+        // Joining settles which take is used.
+        self.remove_other_takes(clip);
+        self.remove_other_takes(next.id);
+        self.remove_clip(next.id);
+        let this = self.clip_mut(clip).unwrap();
+        this.length += next.length;
+        this.fade_out = next.fade_out;
+        this.clamp_fades();
+        true
+    }
+
+    fn remove_other_takes(&mut self, clip: u64) {
+        let stack = self.stack(clip);
+        self.tracks.iter_mut().for_each(|t| t.clips.retain(|c| c.id == clip || !stack.contains(&c.id)));
+        if let Some(c) = self.clip_mut(clip) {
+            c.take = 0;
+        }
+    }
+
+    /// A copy of a track, clips, effects and all, just below it.
+    pub fn duplicate_track(&mut self, track: u64) -> Option<u64> {
+        let place = self.tracks.iter().position(|t| t.id == track)?;
+        let mut copy = self.tracks[place].clone();
+        copy.id = self.id();
+        copy.strip.name.push_str(" copy");
+        copy.armed = false;
+        let mut groups = HashMap::new();
+        for clip in &mut copy.clips {
+            clip.id = self.id();
+            if clip.take != 0 {
+                clip.take = *groups.entry(clip.take).or_insert_with(|| self.id());
+            }
+        }
+        let id = copy.id;
+        self.tracks.insert(place + 1, copy);
+        Some(id)
+    }
+
+    /// Move a track up (-1) or down (1) the list.
+    pub fn shift_track(&mut self, track: u64, by: isize) {
+        let Some(place) = self.tracks.iter().position(|t| t.id == track) else { return };
+        let to = place as isize + by;
+        if (0..self.tracks.len() as isize).contains(&to) {
+            self.tracks.swap(place, to as usize);
+        }
+    }
+
+    /// Seconds in a beat.
+    pub fn beat(&self) -> f64 {
+        60.0 / self.tempo.clamp(20.0, 400.0)
     }
 
     /// A copy of a clip, straight after it.
@@ -330,8 +626,7 @@ impl Project {
         let id = self.id();
         let lane = self.tracks.iter_mut().filter(|t| t.frozen.is_none()).find(|t| t.clips.iter().any(|c| c.id == clip))?;
         let mut copy = lane.clips.iter().find(|c| c.id == clip)?.clone();
-        copy.id = id;
-        copy.start = copy.end();
+        (copy.id, copy.start, copy.take) = (id, copy.end(), 0);
         lane.clips.push(copy);
         Some(id)
     }
@@ -344,10 +639,12 @@ impl Project {
         if from_id == track || frozen || !fits {
             return;
         }
-        let lane = self.track_mut(from_id).unwrap();
-        let index = lane.clips.iter().position(|c| c.id == clip).unwrap();
-        let moved = lane.clips.remove(index);
-        self.track_mut(track).unwrap().clips.push(moved);
+        for id in self.stack(clip) {
+            let lane = self.track_mut(from_id).unwrap();
+            let index = lane.clips.iter().position(|c| c.id == id).unwrap();
+            let moved = lane.clips.remove(index);
+            self.track_mut(track).unwrap().clips.push(moved);
+        }
     }
 
     /// Fade a clip against the clips it overlaps on its track: each pair
@@ -359,7 +656,7 @@ impl Project {
         let this = lane.clips.iter().find(|c| c.id == clip).unwrap().clone();
         let mut changed = false;
         let (mut fade_in, mut fade_out) = (this.fade_in, this.fade_out);
-        for other in lane.clips.iter_mut().filter(|c| c.id != clip) {
+        for other in lane.clips.iter_mut().filter(|c| c.id != clip && !c.muted) {
             if other.start <= this.start && other.end() > this.start && other.end() < this.end() {
                 // The other clip ends inside this one.
                 fade_in = other.end() - this.start;
@@ -411,7 +708,10 @@ impl Project {
         let mut stored = self.clone();
         stored.map_paths(|p| p.strip_prefix(&dir).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf()));
         let text = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| format!("Cannot save project: {e}"))
+        // Written beside it and moved into place, so that being stopped
+        // half way (as phones do to apps) cannot damage the project.
+        let partial = path.with_extension("woodshed-part");
+        std::fs::write(&partial, text).and_then(|_| std::fs::rename(&partial, path)).map_err(|e| format!("Cannot save project: {e}"))
     }
 }
 
@@ -437,26 +737,54 @@ pub fn new_media_path(project: &Path, prefix: &str) -> Result<PathBuf, String> {
     unreachable!()
 }
 
-/// Write interleaved stereo as a 32-bit float WAV file.
-pub fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<(), String> {
-    let data = samples.len() as u32 * 4;
-    let mut bytes = Vec::with_capacity(samples.len() * 4 + 58);
+/// Give a project another name: its file, and the media folder that goes
+/// with it. It must not be open.
+pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    let (media, new_media) = (media_dir(from), media_dir(to));
+    if to.exists() || new_media.exists() {
+        return Err("There is already a project of that name".into());
+    }
+    let mut project = Project::load(from)?;
+    if media.exists() {
+        std::fs::rename(&media, &new_media).map_err(|e| format!("Cannot rename the project's folder: {e}"))?;
+    }
+    project.map_paths(|p| p.strip_prefix(&media).map(|rest| new_media.join(rest)).unwrap_or_else(|_| p.to_path_buf()));
+    if let Err(e) = project.save(to) {
+        let _ = std::fs::rename(&new_media, &media);
+        return Err(e);
+    }
+    std::fs::remove_file(from).map_err(|e| format!("The project was renamed, but its old file is still there: {e}"))
+}
+
+/// The header of a 32-bit float WAV file holding `data` bytes of audio.
+pub fn wav_header(channels: u16, sample_rate: u32, data: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(WAV_HEADER);
     bytes.extend(b"RIFF");
-    bytes.extend((50 + data).to_le_bytes());
+    bytes.extend((50u32.saturating_add(data)).to_le_bytes());
     bytes.extend(b"WAVEfmt ");
     bytes.extend(18u32.to_le_bytes());
     bytes.extend(3u16.to_le_bytes()); // IEEE float
-    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(channels.to_le_bytes());
     bytes.extend(sample_rate.to_le_bytes());
-    bytes.extend((sample_rate * 8).to_le_bytes());
-    bytes.extend(8u16.to_le_bytes());
+    bytes.extend((sample_rate * channels as u32 * 4).to_le_bytes());
+    bytes.extend((channels * 4).to_le_bytes());
     bytes.extend(32u16.to_le_bytes());
     bytes.extend(0u16.to_le_bytes());
     bytes.extend(b"fact");
     bytes.extend(4u32.to_le_bytes());
-    bytes.extend((samples.len() as u32 / 2).to_le_bytes());
+    bytes.extend((data / (channels.max(1) as u32 * 4)).to_le_bytes());
     bytes.extend(b"data");
     bytes.extend(data.to_le_bytes());
+    bytes
+}
+
+/// How long that header is.
+pub const WAV_HEADER: usize = 58;
+
+/// Write interleaved stereo as a 32-bit float WAV file.
+pub fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<(), String> {
+    let mut bytes = wav_header(2, sample_rate, samples.len() as u32 * 4);
+    bytes.reserve(samples.len() * 4);
     samples.iter().for_each(|s| bytes.extend(s.to_le_bytes()));
     std::fs::write(path, bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
@@ -784,7 +1112,7 @@ pub fn cache_dir(project: &Path) -> PathBuf {
 /// Work out a process on the part of its source a clip plays. The
 /// returned job does the work (on any thread) and saves the result as a
 /// new file beside the project; `repoint` then gives it to the clip.
-pub fn process_clip(project: &Project, pool: &Pool, path: &Path, clip: u64, process: Process) -> Result<impl FnOnce() -> Result<(PathBuf, Source), String> + Send + 'static, String> {
+pub fn process_clip(project: &Project, pool: &Pool, path: &Path, clip: u64, process: Process) -> Result<impl FnOnce() -> Result<Processed, String> + Send + 'static, String> {
     let sr = project.sample_rate;
     let (lane, target) = project.clip(clip).ok_or("There is no such clip")?;
     if lane.frozen.is_some() {
@@ -800,6 +1128,8 @@ pub fn process_clip(project: &Project, pool: &Pool, path: &Path, clip: u64, proc
         match process {
             Process::Effect(effect) => effect.process(&mut buf, sr),
             Process::Reverse => buf.reverse(),
+            Process::Mono => buf.iter_mut().for_each(|f| *f = [(f[0] + f[1]) * 0.5; 2]),
+            Process::Stretch { .. } => {}
             Process::Normalize => {
                 let peak = buf.iter().flatten().fold(0.0f32, |a, s| a.max(s.abs()));
                 if peak > 1e-6 {
@@ -808,23 +1138,71 @@ pub fn process_clip(project: &Project, pool: &Pool, path: &Path, clip: u64, proc
                 }
             }
         }
-        let source = loader.store(&file, buf.into_iter().flatten().collect())?;
-        Ok((file, source))
+        let mut samples: Vec<f32> = buf.into_iter().flatten().collect();
+        let mut speed = 1.0;
+        if let Process::Stretch { speed: by, semitones } = process {
+            samples = crate::engine::stretched(samples, sr, by, semitones);
+            speed = by;
+        }
+        let source = loader.store(&file, samples)?;
+        Ok(Processed { file, source, speed })
     })
 }
 
+/// A clip's audio after processing.
+pub struct Processed {
+    pub file: PathBuf,
+    pub source: Source,
+    /// How many times faster it now goes by.
+    pub speed: f64,
+}
+
 /// Point a clip at the processed audio made for it.
-pub fn repoint(project: &mut Project, pool: &mut Pool, clip: u64, file: PathBuf, source: Source) -> Result<(), String> {
+pub fn repoint(project: &mut Project, pool: &mut Pool, clip: u64, made: Processed) -> Result<(), String> {
+    let Processed { file, source, speed } = made;
     pool.put(&file, source);
     let target = project.clip_mut(clip).ok_or("The clip is no longer there to take its processed audio")?;
     target.source = file;
     target.offset = 0.0;
+    target.length /= speed;
+    target.fade_in /= speed;
+    target.fade_out /= speed;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_over_something_keeps_it_as_a_take() {
+        use crate::record::Pass;
+        let mut p = Project::default();
+        let track = p.add_track(TrackKind::Audio);
+        p.add_clip(track, Path::new("/song.wav"), 0.0, 10.0).unwrap();
+        // Punch in over seconds 4 to 6.
+        let over = p.place_recording(track, Path::new("/take.wav"), &[Pass { offset: 0.5, start: 4.0, length: 2.0 }]).unwrap();
+        let heard = |p: &Project| {
+            let mut spans: Vec<(f64, f64, bool)> =
+                p.tracks[0].clips.iter().filter(|c| !c.muted).map(|c| (c.start, c.end(), c.source.ends_with("take.wav"))).collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            spans
+        };
+        assert_eq!(heard(&p), [(0.0, 4.0, false), (4.0, 6.0, true), (6.0, 10.0, false)]);
+        assert_eq!(p.clip(over).unwrap().1.offset, 0.5);
+        assert_eq!(p.take_number(over), Some((2, 2)));
+        p.switch_take(over, 1);
+        assert_eq!(heard(&p), [(0.0, 4.0, false), (4.0, 6.0, false), (6.0, 10.0, false)]);
+
+        // Round a loop: a take for each time, the last whole one in use.
+        let track = p.add_track(TrackKind::Audio);
+        let passes: Vec<Pass> = [(0.0, 4.0), (4.0, 4.0), (8.0, 1.0)].map(|(offset, length)| Pass { offset, start: 2.0, length }).to_vec();
+        let used = p.place_recording(track, Path::new("/loop.wav"), &passes).unwrap();
+        assert_eq!((p.take_number(used), p.clip(used).unwrap().1.offset), (Some((2, 3)), 4.0));
+        // Beside what is there, it is just a clip.
+        let after = p.place_recording(track, Path::new("/loop.wav"), &[Pass { offset: 0.0, start: 6.0, length: 1.0 }]).unwrap();
+        assert_eq!(p.take_number(after), None);
+    }
 
     fn project_with_clip(length: f64) -> (Project, u64, u64) {
         let mut project = Project::default();
@@ -862,6 +1240,111 @@ mod tests {
         project.track_mut(other).unwrap().frozen = Some("/f.wav".into());
         project.remove_clip(copy);
         assert!(project.clip(copy).is_some() && project.clip_mut(copy).is_none());
+    }
+
+    fn spans(project: &Project, track: u64) -> Vec<(f64, f64, f64)> {
+        let mut spans: Vec<_> = project.track(track).unwrap().clips.iter().map(|c| (c.start, c.end(), c.offset)).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        spans
+    }
+
+    #[test]
+    fn stretches_of_time_are_removed_opened_kept_and_pasted() {
+        // One clip from 1 to 5, another track with one from 0 to 6.
+        let (mut project, track, _) = project_with_clip(4.0);
+        let other = project.add_track(TrackKind::Audio);
+        project.add_clip(other, Path::new("/audio/b.wav"), 0.0, 6.0).unwrap();
+        let start = project.clone();
+
+        project.ripple_delete(&[track, other], 2.0, 3.0);
+        assert_eq!(spans(&project, track), [(1.0, 2.0, 0.0), (2.0, 4.0, 2.0)]);
+        assert_eq!(spans(&project, other), [(0.0, 2.0, 0.0), (2.0, 5.0, 3.0)]);
+
+        let mut project = start.clone();
+        project.insert_gap(&[track], 2.0, 1.5);
+        assert_eq!(spans(&project, track), [(1.0, 2.0, 0.0), (3.5, 6.5, 1.0)]);
+        assert_eq!(spans(&project, other), [(0.0, 6.0, 0.0)]);
+
+        let mut project = start.clone();
+        project.crop(&[track, other], 2.0, 4.0);
+        assert_eq!(spans(&project, track), [(0.0, 2.0, 1.0)]);
+        assert_eq!(spans(&project, other), [(0.0, 2.0, 2.0)]);
+
+        // Copied from both tracks and pasted from the second down: there is
+        // no track below that, so one is made.
+        let copied = start.copy_range(&[track, other], 0.5, 2.0);
+        assert_eq!((copied.length, copied.tracks.len()), (1.5, 2));
+        let mut project = start.clone();
+        assert_eq!(project.paste(&copied, Some(other), 10.0).len(), 2);
+        assert_eq!(project.tracks.len(), 3);
+        assert_eq!(spans(&project, other), [(0.0, 6.0, 0.0), (10.5, 11.5, 0.0)]);
+        assert_eq!(spans(&project, project.tracks[2].id), [(10.0, 11.5, 0.5)]);
+        // The original is untouched by copying.
+        assert_eq!(spans(&start, track), [(1.0, 5.0, 0.0)]);
+    }
+
+    #[test]
+    fn takes_are_split_moved_and_chosen_together() {
+        let (mut project, track, first) = project_with_clip(4.0);
+        let second = project.add_clip(track, Path::new("/audio/take2.wav"), 1.0, 4.0).unwrap();
+        for id in [first, second] {
+            project.clip_mut(id).unwrap().take = 7;
+        }
+        project.clip_mut(first).unwrap().muted = true;
+        assert_eq!(project.take_number(second), Some((2, 2)));
+
+        // Split the stack, and choose the first take for the second half only.
+        let half = project.split(second, 3.0).unwrap();
+        assert_eq!((project.take_number(second), project.take_number(half)), (Some((2, 2)), Some((2, 2))));
+        let chosen = project.switch_take(half, 1).unwrap();
+        let heard: Vec<(f64, &Path)> = project.tracks[0].clips.iter().filter(|c| !c.muted).map(|c| (c.start, c.source.as_path())).collect();
+        assert_eq!(heard, [(1.0, Path::new("/audio/take2.wav")), (3.0, Path::new("/audio/a.wav"))]);
+
+        // Moving one moves what is behind it; deleting a take leaves the other.
+        project.move_clip(chosen, 6.0);
+        assert!(project.tracks[0].clips.iter().filter(|c| c.start == 6.0).count() == 2);
+        let left = project.delete_take(chosen).unwrap();
+        assert_eq!((project.take_number(left), project.clip(left).unwrap().1.hidden()), (None, false));
+        assert!(project.delete_take(left).is_none() && project.clip(left).is_some());
+        project.remove_clip(second);
+        assert_eq!(project.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn a_split_heals_and_tracks_are_copied_and_reordered() {
+        let (mut project, track, clip) = project_with_clip(4.0);
+        project.clip_mut(clip).unwrap().fade_out = 0.25;
+        let second = project.split(clip, 3.0).unwrap();
+        assert!(!project.heal(second) && project.heal(clip));
+        assert_eq!(spans(&project, track), [(1.0, 5.0, 0.0)]);
+        assert_eq!(project.clip(clip).unwrap().1.fade_out, 0.25);
+
+        let copy = project.duplicate_track(track).unwrap();
+        assert_ne!(project.track(copy).unwrap().clips[0].id, clip);
+        project.shift_track(copy, -1);
+        assert_eq!(project.tracks[0].id, copy);
+        project.shift_track(copy, -1);
+        assert_eq!(project.tracks[0].id, copy);
+    }
+
+    #[test]
+    fn renaming_takes_the_media_along() {
+        let dir = std::env::temp_dir().join(format!("woodshed-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("Recording 1.woodshed"), dir.join("Blues in E.woodshed"));
+        let (mut project, track, _) = project_with_clip(2.0);
+        let take = new_media_path(&old, "take").unwrap();
+        project.add_clip(track, &take, 0.0, 1.0);
+        project.save(&old).unwrap();
+        rename(&old, &new).unwrap();
+        let project = Project::load(&new).unwrap();
+        assert_eq!(project.tracks[0].clips[1].source, dir.join("Blues in E.media/take-1.wav"));
+        assert!(project.tracks[0].clips[1].source.exists() && !old.exists());
+        assert_eq!(project.tracks[0].clips[0].source, Path::new("/audio/a.wav"));
+        // Never over another project.
+        project.save(&old).unwrap();
+        assert!(rename(&old, &new).is_err() && old.exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -915,16 +1398,16 @@ mod tests {
             let clip = project.tracks[0].clips[1].id;
             project.clip_mut(clip).unwrap().offset = 0.05;
             project.clip_mut(clip).unwrap().length = 0.05;
-            let (file, source) = process_clip(&project, &pool, &path, clip, Process::Reverse).unwrap()().unwrap();
-            repoint(&mut project, &mut pool, clip, file, source).unwrap();
+            let made = process_clip(&project, &pool, &path, clip, Process::Reverse).unwrap()().unwrap();
+            repoint(&mut project, &mut pool, clip, made).unwrap();
             let changed = project.clip(clip).unwrap().1.clone();
             assert_eq!(changed.offset, 0.0);
             assert!(changed.source.starts_with(dir.join("song.media")));
             let audio = &pool.get(&changed.source).unwrap().audio;
             assert_eq!((audio.frames(), audio.is_streamed()), (2400, streamed));
             assert_eq!((audio.stereo(0), audio.stereo(2400), audio.stereo(-1)), ([samples[9598], samples[9599]], [0.0; 2], [0.0; 2]));
-            let (file, source) = process_clip(&project, &pool, &path, clip, Process::Normalize).unwrap()().unwrap();
-            repoint(&mut project, &mut pool, clip, file, source).unwrap();
+            let made = process_clip(&project, &pool, &path, clip, Process::Normalize).unwrap()().unwrap();
+            repoint(&mut project, &mut pool, clip, made).unwrap();
             let audio = &pool.get(&project.clip(clip).unwrap().1.source).unwrap().audio;
             let peak = (0..2400).flat_map(|i| audio.stereo(i)).fold(0.0f32, |a, s| a.max(s.abs()));
             assert!((peak - 0.98).abs() < 1e-4);

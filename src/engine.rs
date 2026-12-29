@@ -25,6 +25,43 @@ pub const MAX_SPEED: f64 = 8.0;
 /// Below this the transport holds still rather than play.
 const HOLD_SPEED: f64 = 0.01;
 
+/// The metronome: beats counted from the start of the timeline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Click {
+    /// Seconds in a beat.
+    pub beat: f64,
+    /// Beats in a bar, the first of which is accented.
+    pub beats: u32,
+    pub level: f32,
+}
+
+impl Click {
+    /// The click's sound `t` seconds after the start of a bar.
+    fn sound(&self, t: f64) -> f32 {
+        if t < 0.0 {
+            return 0.0;
+        }
+        let beat = (t / self.beat + 1e-9).floor();
+        let since = (t - beat * self.beat).max(0.0);
+        if since > 0.05 {
+            return 0.0;
+        }
+        let first = (beat as u64).is_multiple_of(self.beats.max(1) as u64);
+        let (freq, level) = if first { (1760.0, 1.0) } else { (1175.0, 0.6) };
+        let shape = (-since * 90.0).exp() * (since * 2000.0).min(1.0);
+        (since * freq * std::f64::consts::TAU).sin() as f32 * shape as f32 * level * self.level
+    }
+}
+
+/// Clicks counted out before playback starts.
+#[derive(Clone, Copy)]
+struct CountIn {
+    click: Click,
+    /// Seconds to count for, and counted so far.
+    length: f64,
+    done: f64,
+}
+
 pub struct Engine {
     track: Option<Arc<Track>>,
     playing: bool,
@@ -86,6 +123,18 @@ pub struct Engine {
     live: Option<Live>,
     live_on: bool,
     live_block: Vec<[f32; 2]>,
+
+    /// Semitones the pitch is moved by, whatever the speed.
+    transpose: f64,
+    /// The metronome, while a project plays live.
+    click: Option<Click>,
+    count_in: Option<CountIn>,
+    /// Carry on past the end of the project (while recording).
+    run_on: bool,
+    /// When the buffer being rendered will be heard.
+    heard_at: Option<Instant>,
+    /// When the first sound since `play` was, or will be, heard.
+    started_at: Option<Instant>,
 }
 
 impl Engine {
@@ -128,11 +177,18 @@ impl Engine {
             live: None,
             live_on: false,
             live_block: vec![[0.0; 2]; BLOCK],
+            transpose: 0.0,
+            click: None,
+            count_in: None,
+            run_on: false,
+            heard_at: None,
+            started_at: None,
         }
     }
 
     pub fn set_track(&mut self, track: Option<Arc<Track>>) {
         self.playing = false;
+        self.count_in = None;
         self.finished = false;
         self.loop_region = None;
         if let Some(t) = &track {
@@ -190,7 +246,7 @@ impl Engine {
 
     /// Whether what plays is the project mixed on the spot.
     pub fn live_active(&self) -> bool {
-        self.live_on && (self.speed - 1.0).abs() < 1e-9 && self.live.as_ref().is_some_and(|l| Some(l.sample_rate()) == self.track.as_ref().map(|t| t.sample_rate))
+        self.live_on && (self.speed - 1.0).abs() < 1e-9 && self.transpose == 0.0 && self.live.as_ref().is_some_and(|l| Some(l.sample_rate()) == self.track.as_ref().map(|t| t.sample_rate))
     }
 
     /// The level of each channel of the live mixer since last asked.
@@ -230,6 +286,8 @@ impl Engine {
 
     fn frames(&self) -> f64 {
         match &self.live {
+            // Recording can go on for as long as it likes.
+            Some(_) if self.live_active() && self.run_on => 1e12,
             Some(live) if self.live_active() => live.frames() as f64,
             _ => self.track.as_ref().map_or(0.0, |t| t.frames() as f64),
         }
@@ -264,11 +322,50 @@ impl Engine {
             self.reset_to(self.frames());
         }
         self.finished = false;
+        self.started_at = None;
+        self.count_in = None;
         self.playing = true;
+    }
+
+    /// Play after `beats` clicks.
+    pub fn play_after(&mut self, beats: u32, click: Click) {
+        self.play();
+        if self.playing && beats > 0 {
+            self.playing = false;
+            self.count_in = Some(CountIn { click, length: beats as f64 * click.beat, done: 0.0 });
+        }
+    }
+
+    /// While counting in: the beats still to come, counting this one.
+    pub fn counting(&self) -> Option<u32> {
+        self.count_in.map(|c| ((c.length - c.done) / c.click.beat).ceil().max(1.0) as u32)
     }
 
     pub fn pause(&mut self) {
         self.playing = false;
+        self.count_in = None;
+    }
+
+    pub fn set_click(&mut self, click: Option<Click>) {
+        self.click = click;
+    }
+
+    /// Whether playing a project live goes on past its end.
+    pub fn set_run_on(&mut self, on: bool) {
+        self.run_on = on;
+        if !on {
+            self.keep_in_range();
+        }
+    }
+
+    /// When the first sound since playback was last started was heard.
+    pub fn started_at(&self) -> Option<Instant> {
+        self.started_at
+    }
+
+    /// Tell the engine when what it renders next will be heard.
+    fn set_heard_at(&mut self, at: Option<Instant>) {
+        self.heard_at = at;
     }
 
     /// Seek to a time in seconds.
@@ -308,11 +405,20 @@ impl Engine {
     /// Source frames consumed per frame the stretcher emits (in the
     /// direction of play).
     fn stretch(&self) -> f64 {
-        if self.keep_pitch {
-            self.speed.abs()
-        } else {
-            1.0
+        // Transposing is stretching by the change in pitch, which the
+        // resampling to the device's rate then turns back into time.
+        let speed = if self.keep_pitch { self.speed.abs() } else { 1.0 };
+        speed / 2f64.powf(self.transpose / 12.0)
+    }
+
+    /// Move the pitch by a number of semitones.
+    pub fn set_transpose(&mut self, semitones: f64) {
+        let semitones = semitones.clamp(-24.0, 24.0);
+        if (semitones == 0.0) != (self.transpose == 0.0) {
+            self.natural = None;
+            self.prev_pos = self.pos;
         }
+        self.transpose = semitones;
     }
 
     /// 1 playing forwards, -1 backwards.
@@ -402,6 +508,13 @@ impl Engine {
             let n = ((stop - from) as usize).clamp(1, BLOCK);
             if let Some(live) = &mut self.live {
                 live.process(from as i64, &mut self.live_block[..n], 1);
+            }
+            if let Some(click) = &self.click {
+                let sr = track.sample_rate as f64;
+                for (i, f) in self.live_block[..n].iter_mut().enumerate() {
+                    let sound = click.sound((from + i as f64) / sr);
+                    *f = [f[0] + sound, f[1] + sound];
+                }
             }
             self.fifo.extend(self.live_block[..n].iter().copied());
             self.prev_pos = self.pos;
@@ -493,8 +606,19 @@ impl Engine {
         let varispeed = if held { 1.0 } else { self.speed.abs() / self.stretch() };
         let ratio = track.as_ref().map_or(1.0, |t| t.sample_rate as f64 / self.out_rate) * varispeed;
         let fade_step = (1.0 / (0.008 * self.out_rate)) as f32;
-        for frame in out.chunks_mut(channels.max(1)) {
+        for (index, frame) in out.chunks_mut(channels.max(1)).enumerate() {
             let mut s = [0.0f32; 2];
+            let mut counted = 0.0;
+            if let Some(count) = &mut self.count_in {
+                counted = count.click.sound(count.done) * self.volume;
+                count.done += 1.0 / self.out_rate;
+                if count.done >= count.length {
+                    self.count_in = None;
+                    self.playing = true;
+                }
+            } else if self.playing && self.started_at.is_none() {
+                self.started_at = self.heard_at.map(|at| at + Duration::from_secs_f64(index as f64 / self.out_rate));
+            }
             if self.playing && !held {
                 self.fade = (self.fade + fade_step).min(1.0);
             } else {
@@ -520,6 +644,7 @@ impl Engine {
                 let m = &self.stereo;
                 s = [m[0][0] * s[0] + m[0][1] * s[1], m[1][0] * s[0] + m[1][1] * s[1]];
             }
+            s = [s[0] + counted, s[1] + counted];
             // The reference tone, with a short fade either side to avoid clicks.
             let target = if self.tone.is_some() { 1.0 } else { 0.0 };
             if self.tone_level != target || target > 0.0 {
@@ -585,6 +710,24 @@ impl Engine {
         // Long enough for the release and reverb to ring out.
         self.key_tail = (self.out_rate * 4.0) as usize;
     }
+}
+
+/// Interleaved stereo played `speed` times as fast and `semitones` higher,
+/// each without disturbing the other.
+pub fn stretched(samples: Vec<f32>, sample_rate: u32, speed: f64, semitones: f64) -> Vec<f32> {
+    let frames = ((samples.len() / 2) as f64 / speed).round() as usize;
+    let mut engine = Engine::new();
+    engine.set_output_rate(sample_rate);
+    engine.set_track(Some(Arc::new(Track { path: Default::default(), name: String::new(), sample_rate, samples })));
+    engine.set_volume(1.0);
+    engine.set_speed(speed);
+    engine.set_transpose(semitones);
+    engine.play();
+    engine.fade = 1.0;
+    // The resampler is two frames behind.
+    let mut out = vec![0.0; (frames + 2) * 2];
+    engine.render(&mut out, 2);
+    out.split_off(4)
 }
 
 /// The audio output driving an engine. Dropping it stops playback.
@@ -666,9 +809,18 @@ where
     let mut scratch: Vec<f32> = Vec::new();
     device.build_output_stream(
         config.config(),
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            // The device's clock need not be this program's, so only the
+            // delay is taken from it.
+            let times = info.timestamp();
+            let delay = times.playback.saturating_duration_since(times.callback).min(Duration::from_secs(1));
+            let heard = Instant::now() + delay;
             scratch.resize(data.len(), 0.0);
-            engine.lock().unwrap().render(&mut scratch, channels);
+            {
+                let mut engine = engine.lock().unwrap();
+                engine.set_heard_at(Some(heard));
+                engine.render(&mut scratch, channels);
+            }
             for (out, s) in data.iter_mut().zip(&scratch) {
                 *out = T::from_sample(*s);
             }
@@ -687,7 +839,11 @@ fn spawn_silent_clock(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>) {
         let mut next = Instant::now();
         let block = Duration::from_secs_f64(BLOCK as f64 / RATE as f64);
         while !stop.load(Ordering::Relaxed) {
-            engine.lock().unwrap().render(&mut scratch, 2);
+            {
+                let mut engine = engine.lock().unwrap();
+                engine.set_heard_at(Some(Instant::now()));
+                engine.render(&mut scratch, 2);
+            }
             next += block;
             let now = Instant::now();
             if next > now {
@@ -967,5 +1123,75 @@ mod tests {
         assert!(!engine.is_playing() && engine.take_finished());
         engine.set_live_on(false);
         assert!(!engine.live_active());
+    }
+
+    #[test]
+    fn transposing_moves_pitch_and_not_time() {
+        for (speed, semitones) in [(1.0, 7.0), (1.0, -5.0), (0.5, 12.0)] {
+            let mut e = engine(sine_track(440.0, 4.0));
+            e.set_speed(speed);
+            e.set_transpose(semitones);
+            e.play();
+            let out = render(&mut e, SR as usize);
+            let want = 440.0 * 2f64.powf(semitones / 12.0);
+            let got = zero_crossing_freq(&out[9600..]);
+            assert!((got / want - 1.0).abs() < 0.01, "{speed} {semitones}: {got} for {want}");
+            assert!((e.position() - speed).abs() < 0.05, "{}", e.position());
+        }
+        // Done to a clip: twice as long, a fourth up.
+        let track = sine_track(440.0, 1.0);
+        let out = stretched(track.samples.clone(), SR, 0.5, 5.0);
+        assert_eq!(out.len(), 2 * 96000);
+        let left: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
+        let got = zero_crossing_freq(&left[4800..90000]);
+        assert!((got / 587.33 - 1.0).abs() < 0.01, "{got}");
+    }
+
+    #[test]
+    fn counts_in_then_starts_at_a_known_moment() {
+        let mut e = engine(sine_track(440.0, 2.0));
+        let click = Click { beat: 0.25, beats: 4, level: 0.5 };
+        let now = Instant::now();
+        e.set_heard_at(Some(now));
+        e.play_after(2, click);
+        assert_eq!((e.counting(), e.is_playing()), (Some(2), false));
+        let mut out = vec![0.0f32; 2 * SR as usize];
+        e.render(&mut out[..2 * 14400], 2);
+        assert_eq!(e.counting(), Some(1));
+        assert!(e.position() == 0.0 && e.started_at().is_none());
+        e.set_heard_at(Some(now + Duration::from_millis(300)));
+        e.render(&mut out[2 * 14400..], 2);
+        // Half a second of counting, to the sample.
+        let started = e.started_at().unwrap() - now;
+        assert!((started.as_secs_f64() - 0.5).abs() < 1e-4, "{started:?}");
+        assert!((e.position() - 0.5).abs() < 0.01);
+        assert!(out[..9600].iter().any(|s| s.abs() > 0.1));
+        // Stopped while counting, nothing plays.
+        e.play_after(2, click);
+        e.pause();
+        assert!(e.counting().is_none() && !e.is_playing());
+    }
+
+    #[test]
+    fn recording_runs_on_past_the_end_with_the_metronome() {
+        let project = crate::project::Project::default();
+        let pool = crate::project::Pool::new(SR);
+        let mut e = engine(sine_track(440.0, 1.0));
+        e.set_live(Some(Live::build(&project, &pool, None)));
+        e.set_live_on(true);
+        e.set_run_on(true);
+        e.set_click(Some(Click { beat: 0.5, beats: 4, level: 1.0 }));
+        e.play();
+        let out = render(&mut e, 3 * SR as usize);
+        assert!(e.is_playing() && (e.position() - 3.0).abs() < 0.02);
+        // A click on every half second, and quiet between.
+        for beat in 1..6 {
+            let at = beat * SR as usize / 2;
+            assert!(out[at..at + 2400].iter().any(|s| s.abs() > 0.2), "beat {beat}");
+            assert!(out[at + 4800..at + 20000].iter().all(|s| s.abs() < 1e-6));
+        }
+        e.pause();
+        e.set_run_on(false);
+        assert!(e.position() <= 1.0);
     }
 }

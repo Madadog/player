@@ -741,9 +741,60 @@ pub struct Settings {
     /// as a sidebar tab.
     pub playlist_view: bool,
     pub last_dir: Option<PathBuf>,
+    /// Lay the interface out for fingers.
+    pub touch: TouchMode,
+    /// Keep a phone's screen from going dark while Woodshed is open.
+    pub keep_awake: bool,
+    /// Edit mode: the metronome sounds while playing and recording.
+    pub click: bool,
+    pub click_level: f32,
+    /// Bars counted before recording starts.
+    pub count_in: u32,
+    /// Edit mode: show bars and beats, and snap to them.
+    pub grid: bool,
+    /// Play mode: seconds counted down before playback starts, to get
+    /// one's hands to the instrument.
+    pub start_delay: u32,
+    /// How the last export was made.
+    pub export: crate::export::Options,
+    /// What was opened, latest first.
+    pub recent: Vec<PathBuf>,
+}
+
+/// Whether the interface is laid out for fingers.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
+pub enum TouchMode {
+    /// On phones and tablets.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl TouchMode {
+    pub const ALL: [TouchMode; 3] = [TouchMode::Auto, TouchMode::On, TouchMode::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TouchMode::Auto => "On phones and tablets",
+            TouchMode::On => "Always",
+            TouchMode::Off => "Never",
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self == TouchMode::On || (self == TouchMode::Auto && cfg!(target_os = "android"))
+    }
 }
 
 impl Settings {
+    /// Put a file at the top of the recent ones.
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(40);
+    }
+
     /// A speed brought within what the speed control offers: plus or minus
     /// the limit, and no slower than a quarter speed unless the control
     /// runs through zero.
@@ -810,6 +861,15 @@ impl Default for Settings {
             x11_on_wayland: true,
             playlist_view: false,
             last_dir: None,
+            touch: TouchMode::default(),
+            keep_awake: true,
+            click: false,
+            click_level: 0.5,
+            count_in: 0,
+            grid: false,
+            start_delay: 0,
+            export: Default::default(),
+            recent: Vec::new(),
         }
     }
 }
@@ -830,6 +890,9 @@ pub struct Session {
     pub next_id: u64,
     pub selection: Option<(f64, f64)>,
     pub speed: f64,
+    /// Semitones the music is moved up (or down) in play mode, to suit an
+    /// instrument or a voice.
+    pub transpose: f64,
     /// A project's tracks' own heights, by track id, when tracks are not
     /// all one height (see `Settings::independent_track_heights`).
     pub track_heights: std::collections::BTreeMap<u64, f32>,
@@ -837,7 +900,7 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Self {
-        Session { bookmarks: Vec::new(), next_id: 1, selection: None, speed: 1.0, track_heights: Default::default() }
+        Session { bookmarks: Vec::new(), next_id: 1, selection: None, speed: 1.0, transpose: 0.0, track_heights: Default::default() }
     }
 }
 

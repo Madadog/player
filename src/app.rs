@@ -14,8 +14,9 @@ use eframe::egui::{
 use crate::analysis::{Job, Peaks, Spectrogram, PITCH_MAX, PITCH_MIN};
 use crate::display::{Drag, Tiles};
 use crate::edit::Editing;
+use crate::export;
 use crate::filedialog::FileDialog;
-use crate::engine::{Engine, Output, MAX_SPEED, MIN_SPEED};
+use crate::engine::{Click, Engine, Output, MAX_SPEED, MIN_SPEED};
 use crate::mix;
 use crate::project::{self, Pool, Project};
 use crate::session::Blend;
@@ -24,7 +25,8 @@ use crate::midi::{self, MidiSong};
 use crate::playlist_io;
 use crate::session::{Listen, SpectrogramSource, Stereo, WaveChannels};
 use crate::session::{Analysis, FreqScale, LevelScale, Resolution, TimeStep, WindowShape};
-use crate::session::{Follow, KeySound, Library, LoopMode, Session, Settings, SidebarTab, Theme, ViewMode};
+use crate::session::{Follow, KeySound, Library, LoopMode, Session, Settings, SidebarTab, Theme, TouchMode, ViewMode};
+use crate::touch::Touch;
 use crate::track::{self, Track};
 
 pub const ACCENT: Color32 = Color32::from_rgb(255, 184, 76);
@@ -77,8 +79,8 @@ pub struct Loaded {
 /// MIDI file its notes and whether the built-in tone had to be used.
 type Decoded = (Track, Peaks, Option<(MidiSong, bool)>, Option<Editing>);
 
-struct Loading {
-    name: String,
+pub(crate) struct Loading {
+    pub name: String,
     progress: Arc<AtomicU32>,
     rx: Receiver<Result<Decoded, String>>,
 }
@@ -100,7 +102,7 @@ pub struct App {
     /// The settings as last written to disk.
     saved_settings: String,
     pub loaded: Option<Loaded>,
-    loading: Option<Loading>,
+    pub(crate) loading: Option<Loading>,
     pub(crate) error: Option<String>,
     pub mode: Mode,
     /// The project behind the open file, if it is one.
@@ -113,10 +115,10 @@ pub struct App {
     /// Pending "add files to the playlist" dialog.
     add_dialog: Option<Receiver<Option<Vec<PathBuf>>>>,
 
-    library: Library,
+    pub(crate) library: Library,
     library_dirty: bool,
     /// The file that is loaded, or being loaded.
-    current_path: Option<PathBuf>,
+    pub(crate) current_path: Option<PathBuf>,
     /// Start playing as soon as the file being loaded is ready.
     autoplay: bool,
     confirm_delete: bool,
@@ -124,7 +126,7 @@ pub struct App {
     /// The column the playlist was last sorted by, and whether ascending.
     playlist_sort: Option<(SortColumn, bool)>,
     export_dialog: Option<Receiver<Option<PathBuf>>>,
-    show_preferences: bool,
+    pub show_preferences: bool,
 
     /// Heard playback position this frame, seconds.
     pub pos: f64,
@@ -140,8 +142,8 @@ pub struct App {
     pub drag: Drag,
     /// When the user last panned the display by hand.
     pub last_pan: f64,
-    fullscreen: bool,
-    show_help: bool,
+    pub fullscreen: bool,
+    pub show_help: bool,
     /// Bookmark whose label should grab keyboard focus.
     pub focus_label: Option<u64>,
     /// A loop start placed with Ctrl+click, waiting for its end.
@@ -160,12 +162,33 @@ pub struct App {
     pub midi_hidden: u16,
     /// Track marks from CUE sheets, to become bookmarks when their file loads.
     cue_marks: std::collections::HashMap<PathBuf, Vec<(f64, String)>>,
+    /// Recording was asked for, and waits for the system's permission.
+    pub record_when_allowed: Option<std::time::Instant>,
+    /// The inspector shows the level of the selected track's input.
+    pub check_level: bool,
+    pub shown_level: f32,
+    pub show_export: bool,
+    /// Where to export to, being chosen, and an export being made.
+    mix_dialog: Option<Receiver<Option<PathBuf>>>,
+    exporting: Option<Receiver<Result<Vec<PathBuf>, String>>>,
+    /// Something to say for a few seconds, and since when.
+    notice: Option<(String, std::time::Instant)>,
+    pub touch: Touch,
+    /// The beats still to be counted before playback starts.
+    pub counting: Option<u32>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    awake: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut files: Vec<PathBuf>) -> App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        // `--touch` tries the phone's layout on a desktop.
+        if files.iter().any(|f| f.as_os_str() == "--touch") {
+            files.retain(|f| f.as_os_str() != "--touch");
+            settings.touch = TouchMode::On;
+        }
         let saved_settings = serde_json::to_string(&settings).unwrap_or_default();
         let engine = Arc::new(Mutex::new(Engine::new()));
         engine.lock().unwrap().set_volume(settings.volume);
@@ -220,6 +243,16 @@ impl App {
             soundfont_dialog: None,
             midi_hidden: 0,
             cue_marks: Default::default(),
+            record_when_allowed: None,
+            check_level: false,
+            shown_level: 0.0,
+            show_export: false,
+            mix_dialog: None,
+            exporting: None,
+            notice: None,
+            touch: Touch::default(),
+            counting: None,
+            awake: false,
         };
         app.load_soundfont(&cc.egui_ctx);
         app.open_files(files, &cc.egui_ctx);
@@ -317,6 +350,7 @@ impl App {
 
     pub(crate) fn open(&mut self, path: &Path, ctx: &egui::Context) {
         self.stop_recording();
+        self.touch.sheet = None;
         let path = &absolute(path);
         self.current_path = Some(path.clone());
         let progress = Arc::new(AtomicU32::new(0));
@@ -364,7 +398,7 @@ impl App {
         self.project_dialog = Some(dialog.save_file(ctx));
     }
 
-    fn open_dialog(&mut self, ctx: &egui::Context) {
+    pub(crate) fn open_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
         }
@@ -461,7 +495,7 @@ impl App {
         self.loaded.as_ref().and_then(|l| l.spectrograms.first()).map_or(PITCH_MAX, |s| s.top_pitch())
     }
 
-    fn has_midi(&self) -> bool {
+    pub(crate) fn has_midi(&self) -> bool {
         self.loaded.as_ref().is_some_and(|l| l.midi.is_some())
     }
 
@@ -557,6 +591,28 @@ impl App {
                 self.open(&path.with_extension(project::EXTENSION), ctx);
             }
         }
+        if let Some(choice) = self.mix_dialog.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.mix_dialog = None;
+            if let Some(path) = choice {
+                self.settings.last_dir = path.parent().map(Path::to_path_buf);
+                self.start_export(path, ctx);
+            }
+        }
+        if let Some(result) = self.exporting.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.exporting = None;
+            match result {
+                Err(e) => self.error = Some(e),
+                Ok(files) => {
+                    #[cfg(target_os = "android")]
+                    files.iter().for_each(|f| crate::android::media_scan(f));
+                    let folder = files[0].parent().unwrap_or(Path::new("")).display().to_string();
+                    self.notify(match &files[..] {
+                        [one] => format!("Exported {} to {folder}", one.file_name().unwrap_or_default().to_string_lossy()),
+                        many => format!("Exported {} files to {folder}", many.len()),
+                    });
+                }
+            }
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         // In edit mode, dropped audio lands on the timeline as clips.
         let as_clips = self.mode == Mode::Edit && self.edit.is_some() && self.loading.is_none();
@@ -588,6 +644,11 @@ impl App {
                     old.spectrograms.iter().for_each(|s| s.cancel());
                 }
                 let track = Arc::new(track);
+                self.settings.remember(&track.path);
+                self.touch.home = false;
+                if let Some(edit) = &mut self.edit {
+                    edit.recover_recordings();
+                }
                 self.session = Session::load(&track.path);
                 if let Some(marks) = self.cue_marks.remove(&track.path) {
                     self.session_dirty |= self.session.import_bookmarks(&marks);
@@ -627,7 +688,18 @@ impl App {
         }
     }
 
-    fn save_session(&mut self) {
+    /// Let go of the open file.
+    pub(crate) fn unload(&mut self) {
+        if let Some(old) = self.loaded.take() {
+            old.spectrograms.iter().for_each(|s| s.cancel());
+        }
+        self.engine.lock().unwrap().set_track(None);
+        (self.edit, self.current_path, self.session_dirty, self.mode) = (None, None, false, Mode::Play);
+        (self.pos, self.playing) = (0.0, false);
+        self.session = Session::default();
+    }
+
+    pub(crate) fn save_session(&mut self) {
         if let Some(loaded) = &self.loaded {
             if std::mem::take(&mut self.session_dirty) {
                 self.session.save(&loaded.track.path);
@@ -643,6 +715,110 @@ impl App {
         }
     }
 
+    /// Say something for a few seconds.
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), std::time::Instant::now()));
+    }
+
+    /// Whether the interface is laid out for fingers.
+    pub fn touch_on(&self) -> bool {
+        self.settings.touch.is_on()
+    }
+
+    /// Write the project's mix, or its tracks, in the background.
+    pub(crate) fn start_export(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some(edit) = &self.edit else { return };
+        let options = self.settings.export;
+        let path = if options.format.fits(&path) { path } else { with_extension(path, options.format.extension()) };
+        let (project, pool, selection) = (edit.project.clone(), edit.pool.clone(), self.session.selection);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(export::export(&project, &pool, &path, options, selection));
+            ctx.request_repaint();
+        });
+        self.exporting = Some(rx);
+    }
+
+    pub(crate) fn is_exporting(&self) -> bool {
+        self.exporting.is_some()
+    }
+
+    /// The choices an export gives.
+    pub(crate) fn export_options(&mut self, ui: &mut Ui) {
+        let selection = self.session.selection;
+        let options = &mut self.settings.export;
+        ui.horizontal(|ui| {
+            ui.label("Format");
+            egui::ComboBox::from_id_salt("export-format").width(220.0).selected_text(options.format.label()).show_ui(ui, |ui| {
+                for format in export::Format::ALL {
+                    ui.selectable_value(&mut options.format, format, format.label());
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut options.stems, false, "The mix");
+            ui.selectable_value(&mut options.stems, true, "Each track by itself").on_hover_text("A file per track, with its effects and level, all the same length");
+        });
+        ui.add_enabled_ui(selection.is_some(), |ui| {
+            ui.checkbox(&mut options.selection, "Only the selection").on_disabled_hover_text("There is no loop selection");
+        });
+        ui.checkbox(&mut options.normalize, "Normalize").on_hover_text("Bring the loudest point to just under full scale");
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_export && self.edit.is_some();
+        let mut save = false;
+        egui::Window::new("Export").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            self.export_options(ui);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                save = ui.add_enabled(self.exporting.is_none(), egui::Button::new("Save as…")).clicked();
+                if self.exporting.is_some() {
+                    ui.spinner();
+                }
+            });
+        });
+        self.show_export = open;
+        if save && self.mix_dialog.is_none() {
+            let format = self.settings.export.format;
+            let name = self.loaded.as_ref().map_or("Mix".into(), |l| l.track.name.clone());
+            let dialog = FileDialog::new("Export")
+                .add_filter(format.label(), &[format.extension()])
+                .set_file_name(format!("{name}.{}", format.extension()))
+                .set_directory(self.settings.last_dir.clone());
+            self.mix_dialog = Some(dialog.save_file(ctx));
+        }
+    }
+
+    /// Whatever there is to say, at the top of the screen for a while.
+    fn show_notice(&mut self, ctx: &egui::Context) {
+        let touch = self.touch_on();
+        // On a phone there is no room in the top bar, so errors come here too.
+        let error = self.error.clone().filter(|_| touch);
+        let Some((text, since)) = error.clone().map(|e| (e, std::time::Instant::now())).or_else(|| self.notice.clone()) else { return };
+        if since.elapsed().as_secs_f32() > 4.0 {
+            self.notice = None;
+            return;
+        }
+        let top = if touch { 60.0 } else { 40.0 };
+        let shown = egui::Area::new(egui::Id::unique("notice")).order(egui::Order::Tooltip).anchor(Align2::CENTER_TOP, vec2(0.0, top)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(12.0).show(ui, |ui| {
+                ui.set_max_width((ui.ctx().content_rect().width() - 60.0).min(460.0));
+                let mut text = RichText::new(text);
+                if error.is_some() {
+                    text = text.color(ui.visuals().error_fg_color);
+                }
+                ui.label(text);
+                error.is_some() && ui.button("OK").clicked()
+            })
+        });
+        if shown.inner.inner {
+            self.error = None;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     pub fn touch_session(&mut self) {
         self.session_dirty = true;
     }
@@ -651,6 +827,9 @@ impl App {
 
     /// Seek, and make this the point "return on pause" comes back to.
     pub fn seek(&mut self, secs: f64) {
+        if self.recording().is_some() {
+            return;
+        }
         let secs = secs.clamp(0.0, self.duration());
         self.engine.lock().unwrap().seek(secs);
         self.pos = secs;
@@ -658,7 +837,7 @@ impl App {
     }
 
     /// Seek from outside the zoomed display, scrolling it to show the playhead.
-    fn seek_and_show(&mut self, secs: f64) {
+    pub(crate) fn seek_and_show(&mut self, secs: f64) {
         self.seek(secs);
         if self.vertical() && self.settings.follow != Follow::Off {
             self.align_to_piano();
@@ -668,28 +847,30 @@ impl App {
         }
     }
 
-    fn toggle_play(&mut self) {
+    pub(crate) fn toggle_play(&mut self) {
         if self.loaded.is_none() {
             return;
         }
         if self.edit.as_ref().is_some_and(|e| e.is_recording()) {
             return self.stop_recording();
         }
+        let delay = if self.mode == Mode::Play { self.settings.start_delay } else { 0 };
         let mut engine = self.engine.lock().unwrap();
-        if engine.is_playing() {
+        if engine.is_playing() || engine.counting().is_some() {
             engine.pause();
             if self.settings.return_on_pause {
                 engine.seek(self.cue);
                 self.pos = self.cue;
             }
         } else {
-            engine.play();
+            // A click a second, while one's hands get to the instrument.
+            engine.play_after(delay, Click { beat: 1.0, beats: delay.max(1), level: self.settings.click_level });
             self.cue = engine.position();
         }
-        self.playing = engine.is_playing();
+        self.playing = engine.is_playing() || engine.counting().is_some();
     }
 
-    fn add_bookmark(&mut self, edit_label: bool) {
+    pub(crate) fn add_bookmark(&mut self, edit_label: bool) {
         if self.loaded.is_none() {
             return;
         }
@@ -700,7 +881,7 @@ impl App {
         self.touch_session();
     }
 
-    fn previous_bookmark(&mut self) {
+    pub(crate) fn previous_bookmark(&mut self) {
         // While playing, the bookmark just passed keeps slipping behind the
         // playhead, so allow a second to press again and skip further back.
         let grace = if self.playing { 1.0 } else { 0.01 };
@@ -708,15 +889,21 @@ impl App {
         self.seek_and_show(target);
     }
 
-    fn next_bookmark(&mut self) {
+    pub(crate) fn next_bookmark(&mut self) {
         if let Some(target) = self.session.next(self.pos).map(|b| b.time) {
             self.seek_and_show(target);
         }
     }
 
-    fn set_speed(&mut self, speed: f64) {
+    pub(crate) fn set_speed(&mut self, speed: f64) {
         self.session.speed = self.settings.clamp_speed(speed);
         self.engine.lock().unwrap().set_speed(self.session.speed);
+        self.touch_session();
+    }
+
+    /// Move the music's pitch, in semitones, without changing its speed.
+    pub(crate) fn set_transpose(&mut self, semitones: f64) {
+        self.session.transpose = ((semitones * 100.0).round() / 100.0).clamp(-12.0, 12.0);
         self.touch_session();
     }
 
@@ -730,22 +917,22 @@ impl App {
 
     /// Normal speed, in the direction of play (forwards, when the speed
     /// control itself sets the direction).
-    fn normal_speed(&self) -> f64 {
+    pub(crate) fn normal_speed(&self) -> f64 {
         if self.settings.speed_signed { 1.0 } else { 1f64.copysign(self.session.speed) }
     }
 
     /// Turn playback round.
-    fn toggle_reverse(&mut self) {
+    pub(crate) fn toggle_reverse(&mut self) {
         self.set_speed(-self.session.speed);
     }
 
-    fn set_keep_pitch(&mut self, keep_pitch: bool) {
+    pub(crate) fn set_keep_pitch(&mut self, keep_pitch: bool) {
         self.settings.keep_pitch = keep_pitch;
         self.engine.lock().unwrap().set_keep_pitch(keep_pitch);
     }
 
     /// The region the engine should loop, given the loop mode.
-    fn loop_region(&self) -> Option<(f64, f64)> {
+    pub(crate) fn loop_region(&self) -> Option<(f64, f64)> {
         match self.settings.loop_mode {
             LoopMode::Off => None,
             LoopMode::Selection => self.session.selection,
@@ -772,7 +959,8 @@ impl App {
     /// the track, or in edit mode some way past the project's last clip.
     fn view_limit(&self) -> f64 {
         match (&self.edit, self.mode) {
-            (Some(edit), Mode::Edit) => edit.view_limit(),
+            // A recording may have run on past everything else.
+            (Some(edit), Mode::Edit) => edit.view_limit().max(if edit.is_recording() { self.pos + 30.0 } else { 0.0 }),
             _ => self.duration(),
         }
     }
@@ -828,7 +1016,7 @@ impl App {
         self.clamp_view();
     }
 
-    fn set_fullscreen(&mut self, on: bool, ctx: &egui::Context) {
+    pub(crate) fn set_fullscreen(&mut self, on: bool, ctx: &egui::Context) {
         self.fullscreen = on;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
@@ -927,6 +1115,12 @@ impl App {
         if key(Key::Home) {
             self.seek_and_show(0.0);
         }
+        if shift(Key::ArrowUp) {
+            self.set_transpose(self.session.transpose + 1.0);
+        }
+        if shift(Key::ArrowDown) {
+            self.set_transpose(self.session.transpose - 1.0);
+        }
         if key(Key::ArrowUp) {
             self.nudge_speed(0.05);
         }
@@ -1014,6 +1208,9 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui) {
         if self.mode == Mode::Edit && self.edit.is_some() {
+            if self.check_level {
+                self.shown_level = self.input_level();
+            }
             return self.inspector(ui);
         }
         ui.add_space(4.0);
@@ -1119,7 +1316,7 @@ impl App {
     }
 
     /// The playlist as a compact list, for the sidebar.
-    fn playlist(&mut self, ui: &mut Ui, height: f32) {
+    pub(crate) fn playlist(&mut self, ui: &mut Ui, height: f32) {
         self.playlist_controls(ui);
         ui.add_space(2.0);
         let mut action = None;
@@ -1190,7 +1387,7 @@ impl App {
     }
 
     /// The playlist as a full view: a table with sortable metadata columns.
-    fn playlist_table(&mut self, ui: &mut Ui) {
+    pub(crate) fn playlist_table(&mut self, ui: &mut Ui) {
         use egui_extras::{Column, TableBuilder};
         self.meta.poll();
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -1309,7 +1506,7 @@ impl App {
         });
     }
 
-    fn bookmark_list(&mut self, ui: &mut Ui, height: f32) {
+    pub(crate) fn bookmark_list(&mut self, ui: &mut Ui, height: f32) {
         ui.horizontal(|ui| {
             ui.weak("B drops one at the playhead");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1374,7 +1571,8 @@ impl App {
 
     fn preferences_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_preferences;
-        egui::Window::new("Preferences").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let screen = ctx.content_rect().size() - vec2(24.0, 90.0);
+        egui::Window::new("Preferences").open(&mut open).collapsible(false).resizable(false).max_size(screen).scroll(self.touch_on()).show(ctx, |ui| {
             let section = |ui: &mut Ui, title: &str| {
                 ui.add_space(6.0);
                 ui.label(RichText::new(title).strong());
@@ -1418,8 +1616,25 @@ impl App {
                 ui.label("Recording latency");
                 ui.horizontal(|ui| {
                     slider(ui, &mut settings.record_latency_ms, defaults.record_latency_ms, |v| egui::Slider::new(v, 0.0..=500.0).step_by(1.0).suffix(" ms"))
-                        .on_hover_text("New recordings are placed this much earlier, to make up for the delay\nbetween hearing the playback and the recording arriving");
+                        .on_hover_text("Recordings are lined up with what was heard, going by the delays the audio devices report.\nIf takes still land late (Bluetooth headphones often cause it), this moves them earlier");
                     reset_button(ui, &mut settings.record_latency_ms, defaults.record_latency_ms);
+                });
+                ui.end_row();
+                ui.label("Click volume");
+                ui.horizontal(|ui| {
+                    slider(ui, &mut settings.click_level, defaults.click_level, |v| egui::Slider::new(v, 0.05..=1.0).show_value(false))
+                        .on_hover_text("The metronome, and the count before playing or recording");
+                    reset_button(ui, &mut settings.click_level, defaults.click_level);
+                });
+                ui.end_row();
+                ui.label("Before playing starts");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("start-delay").width(190.0).selected_text(delay_label(settings.start_delay)).show_ui(ui, |ui| {
+                        for delay in DELAYS {
+                            ui.selectable_value(&mut settings.start_delay, delay, delay_label(delay));
+                        }
+                    });
+                    reset_button(ui, &mut settings.start_delay, defaults.start_delay);
                 });
                 ui.end_row();
                 ui.label("Track height");
@@ -1522,6 +1737,24 @@ Off: every file is decoded into memory.
                     });
                     ui.end_row();
                 }
+                ui.label("Touch layout");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("touch").width(190.0).selected_text(settings.touch.label()).show_ui(ui, |ui| {
+                        for mode in TouchMode::ALL {
+                            ui.selectable_value(&mut settings.touch, mode, mode.label());
+                        }
+                    });
+                    reset_button(ui, &mut settings.touch, defaults.touch);
+                });
+                ui.end_row();
+                if cfg!(target_os = "android") {
+                    ui.label("Screen");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut settings.keep_awake, "Keep it on while Woodshed is open");
+                        reset_button(ui, &mut settings.keep_awake, defaults.keep_awake);
+                    });
+                    ui.end_row();
+                }
                 ui.label("Interface size");
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("scale")
@@ -1595,8 +1828,8 @@ Off: every file is decoded into memory.
             if ui.button("Reset to defaults").clicked() {
                 let defaults = Settings::default();
                 // Not preferences as such: where you are, not how you like it.
-                let keep = (settings.last_dir.take(), settings.sidebar, settings.view, settings.volume, settings.loop_mode);
-                *settings = Settings { last_dir: keep.0, sidebar: keep.1, view: keep.2, volume: keep.3, loop_mode: keep.4, ..defaults };
+                let keep = (settings.last_dir.take(), settings.sidebar, settings.view, settings.volume, settings.loop_mode, std::mem::take(&mut settings.recent));
+                *settings = Settings { last_dir: keep.0, sidebar: keep.1, view: keep.2, volume: keep.3, loop_mode: keep.4, recent: keep.5, ..defaults };
                 keep_pitch = settings.keep_pitch;
             }
             if keep_pitch != self.settings.keep_pitch {
@@ -1615,7 +1848,7 @@ Off: every file is decoded into memory.
         self.show_preferences = open;
     }
 
-    fn display_settings(&mut self, ui: &mut Ui) {
+    pub(crate) fn display_settings(&mut self, ui: &mut Ui) {
         let settings = &mut self.settings;
         let mut show_piano_range = false;
         let slider_width = (ui.available_width() - 150.0).max(60.0);
@@ -1845,7 +2078,7 @@ Off: every file is decoded into memory.
     }
 
     /// Start the loop selection at the playhead.
-    fn loop_in(&mut self) {
+    pub(crate) fn loop_in(&mut self) {
         let end = self.session.selection.map_or(self.duration(), |s| s.1);
         let end = if end > self.pos { end } else { self.duration() };
         self.session.selection = Some((self.pos, end));
@@ -1854,7 +2087,7 @@ Off: every file is decoded into memory.
     }
 
     /// End the loop selection at the playhead.
-    fn loop_out(&mut self) {
+    pub(crate) fn loop_out(&mut self) {
         let start = self.session.selection.map_or(0.0, |s| s.0);
         let start = if start < self.pos { start } else { 0.0 };
         self.session.selection = Some((start, self.pos));
@@ -1964,6 +2197,17 @@ Off: every file is decoded into memory.
             self.set_keep_pitch(keep_pitch);
         }
 
+        if self.mode == Mode::Play {
+            let mut semitones = self.session.transpose;
+            let drag = egui::DragValue::new(&mut semitones).speed(0.02).range(-12.0..=12.0).max_decimals(2).prefix("Key ").suffix(" st").custom_formatter(|v, _| format!("{v:+}"));
+            let response = ui.add(drag).on_hover_text("Move the pitch by semitones without changing the speed (Shift+↑ / ↓). Double-click for the original key");
+            if double_clicked(ui, &response) {
+                self.set_transpose(0.0);
+            } else if response.changed() {
+                self.set_transpose(semitones);
+            }
+        }
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
             if ui.button(label).on_hover_text("Toggle the full-screen display (F)").clicked() {
@@ -1982,7 +2226,7 @@ Off: every file is decoded into memory.
         });
     }
 
-    fn seek_bar(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
+    pub(crate) fn seek_bar(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         let duration = self.duration();
         let painter = ui.painter_at(rect.expand(6.0));
         let groove = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
@@ -2030,7 +2274,7 @@ Off: every file is decoded into memory.
             ("Space", "Play / pause"),
             ("← / →", "Seek back / forward (Shift: further)"),
             ("Home", "Back to the start"),
-            ("↑ / ↓", "Speed up / slow down by 5%"),
+            ("↑ / ↓", "Speed up / slow down by 5% (Shift: key up / down)"),
             ("T", "Speed keeps pitch (time-stretch) on / off"),
             ("R", "Play backwards / forwards"),
             ("E", "Play mode / edit mode"),
@@ -2038,10 +2282,14 @@ Off: every file is decoded into memory.
             ("Drag a clip", "Move it, also to another track (Alt: no snapping)"),
             ("Drag a clip's edge", "Trim it"),
             ("Drag the squares at a clip's top", "Fade in / fade out"),
-            ("S", "Split at the playhead"),
-            ("X", "Crossfade the selected clip with those it overlaps"),
-            ("Delete", "Delete the clip, or cut the loop selection from the track"),
-            ("Ctrl+D", "Duplicate the clip"),
+            ("S / J", "Split at the playhead / join to the next clip"),
+            ("X / Q", "Crossfade with overlapping clips / mute the clip"),
+            ("Ctrl+X, C, V, D", "Cut, copy, paste, duplicate a clip or the selection"),
+            ("Delete", "Delete the clip, or cut the selection (Shift: and close the gap)"),
+            (", / .", "Nudge the clip earlier / later"),
+            ("Ctrl+T / Shift+T", "Next / previous take"),
+            ("A", "Select the clip's stretch of time"),
+            ("C", "Metronome on / off"),
             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
             ("Ctrl+R", "Record / stop recording"),
             ("M", "Show or hide the mixer"),
@@ -2090,7 +2338,7 @@ Off: every file is decoded into memory.
         self.show_help = open;
     }
 
-    fn empty_state(&self, ui: &mut Ui) {
+    pub(crate) fn empty_state(&self, ui: &mut Ui) {
         ui.centered_and_justified(|ui| match &self.loading {
             Some(loading) => {
                 let done = loading.progress.load(Ordering::Relaxed) as f32 / 10.0;
@@ -2139,14 +2387,12 @@ impl App {
         {
             let mut engine = self.engine.lock().unwrap();
             self.pos = engine.position();
-            self.playing = engine.is_playing();
+            self.counting = engine.counting();
+            self.playing = engine.is_playing() || self.counting.is_some();
             finished = engine.take_finished();
         }
-        // A recording can run on past the end of what there is to play along to.
-        if let Some(pos) = self.edit.as_ref().and_then(|e| e.recording_position()) {
-            self.pos = pos;
-            self.playing = true;
-        } else if finished && self.mode == Mode::Edit {
+        self.follow_recording(&ctx);
+        if finished && self.mode == Mode::Edit {
             self.playing = false;
         } else if finished {
             // Move on through the playlist, unless a loop is being rehearsed.
@@ -2170,7 +2416,76 @@ impl App {
             self.settings.view = ViewMode::default();
         }
         self.hotkeys(&ctx);
+        self.apply_touch_style(&ctx);
+        if self.touch_on() {
+            self.touch_frame(ui);
+        } else {
+            self.desktop_frame(ui);
+        }
+        if let Some(beats) = self.counting {
+            // The count, large enough to see from where one plays.
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("counting")));
+            let centre = ui.max_rect().center();
+            painter.circle_filled(centre, 80.0, Color32::from_black_alpha(190));
+            painter.text(centre, Align2::CENTER_CENTER, beats.to_string(), FontId::proportional(96.0), ACCENT);
+        }
+        if self.show_help {
+            self.help_window(&ctx);
+        }
+        if self.show_preferences {
+            self.preferences_window(&ctx);
+        }
+        if self.show_export {
+            self.export_window(&ctx);
+        }
+        self.show_notice(&ctx);
+        crate::filedialog::show(&ctx);
+        if ctx.zoom_factor() != self.settings.ui_scale {
+            ctx.set_zoom_factor(self.settings.ui_scale);
+        }
+        #[cfg(target_os = "android")]
+        if self.awake != self.settings.keep_awake {
+            self.awake = self.settings.keep_awake;
+            crate::android::keep_awake(self.awake);
+        }
 
+        // The speed stays within what the preferences now allow.
+        if self.loaded.is_some() && self.settings.clamp_speed(self.session.speed) != self.session.speed {
+            self.set_speed(self.session.speed);
+        }
+        self.settle_project(&ctx);
+        self.reanalyse(&ctx);
+        self.follow_playhead(now);
+        let (region, gap) = match self.recording() {
+            Some(recording) => (recording.region, recording.gap),
+            None => (self.loop_region(), self.settings.loop_gap),
+        };
+        let click = self.click().filter(|_| self.mode == Mode::Edit && self.settings.click);
+        {
+            let mut engine = self.engine.lock().unwrap();
+            engine.set_loop(region, gap);
+            engine.set_stereo(self.settings.stereo.matrix());
+            engine.set_click(click);
+            engine.set_transpose(if self.mode == Mode::Play { self.session.transpose } else { 0.0 });
+        }
+
+        if self.playing {
+            ctx.request_repaint();
+        } else if self.loading.is_some() || self.exporting.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // Persist edits once the pointer and keyboard are idle.
+        if !ctx.egui_is_using_pointer() && !ctx.text_edit_focused() {
+            self.save_session();
+            self.save_settings();
+            if std::mem::take(&mut self.library_dirty) {
+                self.library.save();
+            }
+        }
+    }
+
+    /// The panels of the desktop's layout.
+    fn desktop_frame(&mut self, ui: &mut Ui) {
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
         if self.mode == Mode::Edit && self.edit.is_some() {
             // Folded, the mixer is just its title bar. (Separate panels, so the
@@ -2207,46 +2522,7 @@ impl App {
                 self.empty_state(ui);
             }
         });
-        if self.show_help {
-            self.help_window(&ctx);
-        }
-        if self.show_preferences {
-            self.preferences_window(&ctx);
-        }
-        crate::filedialog::show(&ctx);
-        if ctx.zoom_factor() != self.settings.ui_scale {
-            ctx.set_zoom_factor(self.settings.ui_scale);
-        }
-
-        // The speed stays within what the preferences now allow.
-        if self.loaded.is_some() && self.settings.clamp_speed(self.session.speed) != self.session.speed {
-            self.set_speed(self.session.speed);
-        }
-        self.settle_project(&ctx);
-        self.reanalyse(&ctx);
-        self.follow_playhead(now);
-        let region = self.loop_region();
-        {
-            let mut engine = self.engine.lock().unwrap();
-            engine.set_loop(region, self.settings.loop_gap);
-            engine.set_stereo(self.settings.stereo.matrix());
-        }
-
-        if self.playing {
-            ctx.request_repaint();
-        } else if self.loading.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        // Persist edits once the pointer and keyboard are idle.
-        if !ctx.egui_is_using_pointer() && !ctx.text_edit_focused() {
-            self.save_session();
-            self.save_settings();
-            if std::mem::take(&mut self.library_dirty) {
-                self.library.save();
-            }
-        }
     }
-
 }
 
 /// Open a project: read it (a path that does not exist yet starts an
@@ -2267,6 +2543,19 @@ fn load_project(path: &Path, font: Option<&Arc<rustysynth::SoundFont>>, stream: 
     Ok((track, Editing::new(project, pool, path.to_path_buf())))
 }
 
+/// The choices of seconds to count down before playing.
+pub(crate) const DELAYS: [u32; 6] = [0, 2, 3, 4, 5, 10];
+
+pub(crate) fn delay_label(seconds: u32) -> String {
+    if seconds == 0 { "Start at once".into() } else { format!("Count {seconds} seconds") }
+}
+
+/// A path with an extension added, keeping any dots in its name.
+fn with_extension(mut path: PathBuf, extension: &str) -> PathBuf {
+    path.as_mut_os_string().push(format!(".{extension}"));
+    path
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Play,
@@ -2278,7 +2567,7 @@ enum Icon {
 /// Whether a widget was just double-clicked. Sliders only sense drags, so
 /// this looks at the pointer itself; a double click that lands in a value
 /// box being typed into does not count.
-fn double_clicked(ui: &Ui, response: &egui::Response) -> bool {
+pub(crate) fn double_clicked(ui: &Ui, response: &egui::Response) -> bool {
     response.contains_pointer()
         && !ui.ctx().text_edit_focused()
         && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))

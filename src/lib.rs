@@ -4,6 +4,7 @@
 //! with [`desktop_main`]; on Android the library is built as a shared object
 //! whose `android_main` the native activity calls.
 
+mod actions;
 #[cfg(target_os = "android")]
 mod android;
 mod analysis;
@@ -14,6 +15,7 @@ mod display;
 mod edit;
 mod effects;
 mod engine;
+mod export;
 mod filedialog;
 mod metadata;
 mod midi;
@@ -23,6 +25,8 @@ mod playlist_io;
 mod project;
 mod record;
 mod session;
+mod takes;
+mod touch;
 mod track;
 
 #[cfg(not(target_os = "android"))]

@@ -315,6 +315,7 @@ impl App {
         painter.rect_filled(full, CornerRadius::ZERO, BACKGROUND);
 
         // -------------------------------------------------------- input
+        let touch = self.touch_on();
         let g = Geometry::new(full, &self.settings, &self.view);
         let flags = self.flags(&painter, &g);
         let flag_at = |p: Pos2| flags.iter().rev().find(|f| f.rect.contains(p)).map(|f| (f.id, f.time));
@@ -324,7 +325,7 @@ impl App {
                 return None;
             }
             let (da, db) = ((g.time.at(a) - g.along(p)).abs(), (g.time.at(b) - g.along(p)).abs());
-            (da.min(db) <= GRAB).then_some(da < db)
+            (da.min(db) <= if touch { 20.0 } else { GRAB }).then_some(da < db)
         };
         let over_piano = |p: Pos2| g.piano.is_some_and(|r| r.contains(p));
         let over_divider = |p: Pos2| g.divider().is_some_and(|r| r.contains(p));
@@ -354,6 +355,9 @@ impl App {
                 Drag::None
             } else if ctrl {
                 Drag::Select { anchor: g.time_at(origin).clamp(0.0, duration) }
+            } else if touch {
+                // The seek bar is there for scrubbing; a finger here scrolls.
+                Drag::Pan
             } else {
                 Drag::Scrub
             };
@@ -393,7 +397,7 @@ impl App {
                 }
                 (Drag::Pan, _) => {
                     self.view.start -= g.along(delta.to_pos2()) as f64 / g.time.scale();
-                    if let Some(pitch) = g.pitch {
+                    if let Some(pitch) = g.pitch.filter(|_| !touch || ui.input(|i| i.multi_touch().is_some())) {
                         (self.view.pitch_lo, self.view.pitch_hi) = pitch.panned(g.across(delta.to_pos2()));
                     }
                     self.last_pan = now;

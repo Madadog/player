@@ -142,14 +142,50 @@ pub fn request_storage_access() {
     }
 }
 
-/// Whether recording is allowed; if not, the permission prompt is shown.
+const RECORD: &str = "android.permission.RECORD_AUDIO";
+
+/// Whether recording is allowed.
 pub fn microphone_allowed() -> bool {
-    const RECORD: &str = "android.permission.RECORD_AUDIO";
-    let allowed = has_permission(RECORD);
-    if !allowed {
+    has_permission(RECORD)
+}
+
+/// Show the prompt for recording, unless it has been answered with yes.
+pub fn ask_for_microphone() {
+    if !has_permission(RECORD) {
         request_permissions(&[RECORD]);
     }
-    allowed
+}
+
+/// Keep the screen from going dark, or let it.
+pub fn keep_awake(on: bool) {
+    use winit::platform::android::activity::WindowManagerFlags as Flags;
+    if let Some(app) = APP.get() {
+        let (add, remove) = if on { (Flags::KEEP_SCREEN_ON, Flags::empty()) } else { (Flags::empty(), Flags::KEEP_SCREEN_ON) };
+        app.set_window_flags(add, remove);
+    }
+}
+
+/// The app's own folder in shared storage, which needs no permission.
+pub fn shared_dir() -> Option<PathBuf> {
+    APP.get()?.external_data_path()
+}
+
+/// Have the system's media library notice a new file, so that other apps
+/// (music players, and the ones that share things) offer it.
+pub fn media_scan(path: &Path) {
+    with_activity(|env, activity| {
+        let string_class = env.find_class(jni_str!("java/lang/String"))?;
+        let paths = env.new_object_array(1, &string_class, JObject::null())?;
+        let path = env.new_string(path.to_string_lossy())?;
+        paths.set_element(env, 0, &path)?;
+        env.call_static_method(
+            jni_str!("android/media/MediaScannerConnection"),
+            jni_str!("scanFile"),
+            jni_sig!("(Landroid/content/Context;[Ljava/lang/String;[Ljava/lang/String;Landroid/media/MediaScannerConnection$OnScanCompletedListener;)V"),
+            &[activity.into(), (&paths).into(), (&JObject::null()).into(), (&JObject::null()).into()],
+        )?;
+        Ok(())
+    });
 }
 
 /// The top of shared storage, usually `/storage/emulated/0`.

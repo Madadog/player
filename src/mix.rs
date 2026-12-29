@@ -295,6 +295,9 @@ impl Live {
 }
 
 fn part(clip: &Clip, pool: &Pool, sr: f64) -> Option<Part> {
+    if clip.muted {
+        return None;
+    }
     let source = pool.get(&clip.source)?;
     let frames = (clip.length * sr).round() as i64;
     let plain = (clip.fade_in * sr) as i64 + 1..frames - (clip.fade_out * sr) as i64 - 1;
